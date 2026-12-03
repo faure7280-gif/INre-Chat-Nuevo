@@ -1,6 +1,8 @@
 package cu.inre.chat.data
 
 import android.content.Context
+import android.net.Uri
+import java.io.File
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import kotlinx.coroutines.Dispatchers
@@ -12,13 +14,14 @@ import javax.mail.AuthenticationFailedException
 import javax.mail.Flags
 import javax.mail.Folder
 import javax.mail.Message
-import javax.mail.MessagingException
 import javax.mail.Multipart
 import javax.mail.Session
 import javax.mail.Store
 import javax.mail.Transport
 import javax.mail.internet.InternetAddress
 import javax.mail.internet.MimeMessage
+import javax.mail.internet.MimeBodyPart
+import javax.mail.internet.MimeMultipart
 
 /** Nauta email transport. Messages are ordinary email payloads rendered as chats by INRE. */
 class NautaMailTransport(context: Context) {
@@ -106,18 +109,21 @@ class NautaMailTransport(context: Context) {
         return validateCredentials(email(), password)
     }
 
-    data class Incoming(val id: String, val sender: String, val senderName: String, val text: String, val timestamp: Long)
+    data class OutgoingAttachment(val uri: Uri, val name: String, val mimeType: String)
+    data class SavedAttachment(val name: String, val path: String, val mimeType: String)
+    data class Incoming(val id: String, val sender: String, val senderName: String, val text: String, val timestamp: Long, val attachments: List<SavedAttachment> = emptyList())
 
     suspend fun send(
         to: String, senderName: String, text: String,
-        messageId: String = UUID.randomUUID().toString()
+        messageId: String = UUID.randomUUID().toString(),
+        attachments: List<OutgoingAttachment> = emptyList()
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val from = email()
             val password = secrets.getString("password", "") ?: error("Configura tu contraseña Nauta en Ajustes")
             require(from.isNotBlank() && password.isNotBlank()) { "Configura tu cuenta Nauta en Ajustes" }
             require(to.trim().matches(Regex("^[A-Za-z0-9._%+-]+@nauta\\.cu$"))) { "El destinatario debe tener correo @nauta.cu" }
-            require(text.isNotBlank()) { "El mensaje está vacío" }
+            require(text.isNotBlank() || attachments.isNotEmpty()) { "Escribe un mensaje o selecciona un archivo" }
 
             val payload = JSONObject()
                 .put("id", messageId)
@@ -125,15 +131,33 @@ class NautaMailTransport(context: Context) {
                 .put("senderName", senderName)
                 .put("recipient", to.trim().lowercase())
                 .put("text", text)
+                .put("attachments", org.json.JSONArray().also { a -> attachments.forEach { a.put(it.name) } })
                 .put("timestamp", System.currentTimeMillis())
                 .toString()
 
             val session = Session.getInstance(smtpProperties())
+            val temporaryFiles = mutableListOf<File>()
             val message = MimeMessage(session).apply {
                 setFrom(InternetAddress(from, senderName.take(80), "UTF-8"))
                 setRecipients(Message.RecipientType.TO, InternetAddress.parse(to.trim(), false))
                 subject = "[INRE] Mensaje de ${senderName.take(80)}"
-                setText(payload, "UTF-8", "plain")
+                if (attachments.isEmpty()) {
+                    setText(payload, "UTF-8", "plain")
+                } else {
+                    val multipart = MimeMultipart()
+                    val textPart = MimeBodyPart().apply { setText(payload, "UTF-8", "plain") }
+                    multipart.addBodyPart(textPart)
+                    attachments.forEach { item ->
+                        val safeName = item.name.replace(Regex("[\\/\\r\\n]"), "_").take(120).ifBlank { "archivo" }
+                        val temp = File.createTempFile("inre_attach_", ".bin", app.cacheDir)
+                        app.contentResolver.openInputStream(item.uri)?.use { input -> temp.outputStream().use { output -> input.copyTo(output) } }
+                            ?: error("No se pudo leer el archivo ${item.name}")
+                        temporaryFiles.add(temp)
+                        val part = MimeBodyPart().apply { attachFile(temp); fileName = safeName; setHeader("Content-Type", "${item.mimeType}; name=\"$safeName\"") }
+                        multipart.addBodyPart(part)
+                    }
+                    setContent(multipart)
+                }
                 setHeader("X-INRE-Message", "1")
                 setHeader("X-INRE-Message-ID", messageId)
                 sentDate = java.util.Date()
@@ -146,6 +170,7 @@ class NautaMailTransport(context: Context) {
                 throw IllegalStateException("No se pudo enviar por SMTP: ${describeFailure(e)}", e)
             } finally {
                 if (transport.isConnected) runCatching { transport.close() }
+                temporaryFiles.forEach { runCatching { it.delete() } }
             }
         }
     }
@@ -177,16 +202,19 @@ class NautaMailTransport(context: Context) {
                         val data = runCatching { JSONObject(jsonText) }.getOrNull() ?: continue
                         val recipient = data.optString("recipient").trim()
                         val body = data.optString("text")
-                        if (recipient.equals(account, true) && body.isNotBlank()) {
+                        val hasAttachments = (data.optJSONArray("attachments")?.length() ?: 0) > 0
+                        if (recipient.equals(account, true) && (body.isNotBlank() || hasAttachments)) {
                             val sender = data.optString("sender").ifBlank {
                                 (message.from?.firstOrNull() as? InternetAddress)?.address.orEmpty()
                             }
+                            val savedAttachments = saveIncomingAttachments(message)
                             found += Incoming(
                                 data.optString("id").ifBlank { "${message.messageNumber}" },
                                 sender,
                                 data.optString("senderName").ifBlank { sender.substringBefore('@') },
                                 body,
-                                data.optLong("timestamp", message.sentDate?.time ?: System.currentTimeMillis())
+                                data.optLong("timestamp", message.sentDate?.time ?: System.currentTimeMillis()),
+                                savedAttachments
                             )
                             message.setFlag(Flags.Flag.SEEN, true)
                         }
@@ -199,6 +227,23 @@ class NautaMailTransport(context: Context) {
                 if (store.isConnected) store.close()
             }
         }
+    }
+
+    private fun saveIncomingAttachments(message: Message): List<SavedAttachment> {
+        val multipart = message.content as? Multipart ?: return emptyList()
+        val folder = File(app.filesDir, "received_attachments").apply { mkdirs() }
+        val saved = mutableListOf<SavedAttachment>()
+        for (i in 0 until multipart.count) {
+            val part = multipart.getBodyPart(i)
+            val originalName = part.fileName ?: continue
+            if (part.isMimeType("text/plain")) continue
+            val safeName = originalName.replace(Regex("[\\/\\r\\n]"), "_").take(120).ifBlank { "archivo" }
+            val file = File(folder, "${UUID.randomUUID()}_$safeName")
+            runCatching { part.inputStream.use { input -> file.outputStream().use { output -> input.copyTo(output) } } }
+                .onSuccess { saved.add(SavedAttachment(safeName, file.absolutePath, part.contentType.substringBefore(';'))) }
+                .onFailure { file.delete() }
+        }
+        return saved
     }
 
     private fun extractText(message: Message): String {

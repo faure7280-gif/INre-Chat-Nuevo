@@ -1,4 +1,4 @@
-# INRE Chat 0.4.6 — conexión Nauta y correcciones de interfaz
+# INRE Chat 0.4.7 — Nauta, chat personal y archivos adjuntos
 
 Proyecto Android nativo en Kotlin + Jetpack Compose. Conserva la interfaz roja/negra, la presentación inicial y la barra inferior flotante de la versión 0.3.3.
 
@@ -9,6 +9,9 @@ Proyecto Android nativo en Kotlin + Jetpack Compose. Conserva la interfaz roja/n
 - Validación previa de credenciales contra IMAP y SMTP antes de guardar una cuenta nueva.
 - Estado visible de la cuenta: pendiente de validar, validando, validada o error con el motivo devuelto por el servidor.
 - Envío de mensajes individuales como correos con asunto `[INRE]` y contenido estructurado.
+- Conversación «Mis notas» dirigida a la propia cuenta Nauta para enviarse mensajes a uno mismo.
+- Selector de archivos del dispositivo y envío de adjuntos reales como partes MIME del correo.
+- Recepción de adjuntos MIME, almacenamiento privado dentro de la app y apertura desde la conversación.
 - Lectura de la bandeja IMAP y conversión de mensajes `[INRE]` en burbujas dentro de la conversación.
 - Actualización manual y consulta automática mientras INRE está abierta (aprox. cada minuto).
 - Sincronización periódica en segundo plano con WorkManager (mínimo Android de 15 minutos, sujeto a restricciones del sistema).
@@ -27,7 +30,7 @@ Ambas personas deben tener una cuenta Nauta activa y acceso al correo. Los mensa
 
 ## Limitaciones reales de esta primera integración
 
-- Esta versión activa chats individuales de texto. Los grupos, archivos, fotos, audios, llamadas, confirmaciones de lectura y cifrado de extremo a extremo todavía no están implementados.
+- Esta versión activa chats individuales y envío/recepción de adjuntos MIME. Los grupos, llamadas, confirmaciones de lectura y cifrado de extremo a extremo todavía no están implementados.
 - No hay directorio central de usuarios: añadir un correo no verifica que la otra persona tenga INRE instalado.
 - No es mensajería instantánea de baja latencia: correo Nauta es el transporte y puede tardar en entregar.
 - No se debe presentar como cifrado de extremo a extremo. El correo puede quedar almacenado en los servidores y buzones Nauta.
@@ -59,3 +62,15 @@ El workflow de GitHub Actions compila `assembleDebug` y publica el APK como arte
 
 ## Verificación pendiente
 Este entorno no dispone de Gradle, del wrapper JAR ni de acceso DNS a los servidores Nauta, por lo que aquí no se puede certificar una compilación ni una entrega real entre dos cuentas. El proyecto queda preparado para que GitHub Actions ejecute `assembleDebug`; la autenticación y el intercambio real deben confirmarse instalando el APK y probando dos cuentas Nauta activas. No se debe considerar validada una cuenta hasta que la app muestre que ambos servicios aceptaron las credenciales.
+
+
+## 0.4.7 – chat personal, adjuntos y tema claro
+- Se fuerza el color del texto introducido, las etiquetas y el cursor en los campos de registro y configuración de correo para evitar texto blanco sobre fondo blanco.
+- Se añade «Mis notas», una conversación que utiliza la propia dirección Nauta como destinatario.
+- El selector de documentos permite elegir varios archivos desde el almacenamiento del teléfono.
+- Los archivos se adjuntan al mensaje como partes MIME reales; los envíos fallidos conservan las URI para reintentar.
+- Los adjuntos recibidos se guardan en el almacenamiento privado de INRE y aparecen en la conversación para abrirlos.
+- Los archivos abiertos desde la conversación se comparten mediante FileProvider, sin exponer rutas privadas.
+
+## Verificación de 0.4.7
+La edición del código y la comprobación de estructura del ZIP no equivalen a una compilación Android. Este entorno no tiene Gradle ni el wrapper JAR; por tanto, el workflow de GitHub Actions debe confirmar primero que el proyecto compila. Después hay que probar el envío de texto y adjuntos entre dos cuentas Nauta reales y el envío a la propia cuenta.

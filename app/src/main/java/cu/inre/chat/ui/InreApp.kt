@@ -1,9 +1,16 @@
 package cu.inre.chat.ui
 
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.provider.OpenableColumns
+import java.io.File
+import androidx.core.content.FileProvider
 import cu.inre.chat.data.NautaMailTransport
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -35,6 +42,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -45,7 +53,8 @@ import java.util.Date
 import java.util.Locale
 
 private data class ChatItem(val id: String, val title: String, val email: String, val preview: String, val time: String, val group: Boolean = false)
-private data class ChatLine(val id: String, val text: String, val mine: Boolean, val time: String)
+private data class ChatFile(val name: String, val path: String, val mimeType: String)
+private data class ChatLine(val id: String, val text: String, val mine: Boolean, val time: String, val attachments: List<ChatFile> = emptyList())
 private enum class MainTab { Chats, Contacts, Groups, Settings }
 
 private data class IntroPage(
@@ -82,6 +91,14 @@ fun InreApp(themeMode: String, onThemeModeChange: (String) -> Unit) {
     var contacts by remember { mutableStateOf(loadContacts(prefs)) }
     var lines by remember { mutableStateOf(loadLines(prefs)) }
     var composer by remember { mutableStateOf("") }
+    var selectedAttachments by remember { mutableStateOf<List<NautaMailTransport.OutgoingAttachment>>(emptyList()) }
+    val attachmentPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        selectedAttachments = uris.map { uri ->
+            runCatching { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+            val name = runCatching { context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c -> if (c.moveToFirst()) c.getString(0) else null } }.getOrNull() ?: "archivo"
+            NautaMailTransport.OutgoingAttachment(uri, name, context.contentResolver.getType(uri) ?: "application/octet-stream")
+        }
+    }
     var search by remember { mutableStateOf("") }
     var showAddContact by remember { mutableStateOf(false) }
     var showCreateGroup by remember { mutableStateOf(false) }
@@ -100,6 +117,13 @@ fun InreApp(themeMode: String, onThemeModeChange: (String) -> Unit) {
     fun saveAll() {
         saveChats(prefs, chats); saveContacts(prefs, contacts); saveLines(prefs, lines)
     }
+    fun ensureSelfChat() {
+        val own = mail.email()
+        if (own.isBlank()) return
+        val self = ChatItem("self-$own", "Mis notas", own, "Envíate mensajes y archivos", "")
+        chats = listOf(self) + chats.filterNot { it.title == "Mis notas" }
+        saveAll()
+    }
     fun openContact(contact: ChatItem) {
         val existing = chats.firstOrNull { it.email.equals(contact.email, true) }
         val stable = existing ?: contact.copy(id = "mail-${contact.email.lowercase()}", preview = "Inicia una conversación", time = "")
@@ -114,7 +138,14 @@ fun InreApp(themeMode: String, onThemeModeChange: (String) -> Unit) {
             val stillPending = JSONArray()
             for (i in 0 until pending.length()) {
                 val item = pending.optJSONObject(i) ?: continue
-                val sent = mail.send(item.optString("to") ?: "", item.optString("senderName") ?: "", item.optString("text") ?: "", item.optString("id") ?: "")
+                val queuedFiles = mutableListOf<NautaMailTransport.OutgoingAttachment>()
+                val filesJson = item.optJSONArray("attachments") ?: JSONArray()
+                for (j in 0 until filesJson.length()) {
+                    val f = filesJson.optJSONObject(j) ?: continue
+                    val uri = runCatching { Uri.parse(f.optString("uri")) }.getOrNull() ?: continue
+                    queuedFiles.add(NautaMailTransport.OutgoingAttachment(uri, f.optString("name", "archivo"), f.optString("mime", "application/octet-stream")))
+                }
+                val sent = mail.send(item.optString("to") ?: "", item.optString("senderName") ?: "", item.optString("text") ?: "", item.optString("id") ?: "", queuedFiles)
                 if (sent.isFailure) stillPending.put(item)
             }
             prefs.edit().putString("inre_outbox", stillPending.toString()).apply()
@@ -131,7 +162,8 @@ fun InreApp(themeMode: String, onThemeModeChange: (String) -> Unit) {
                         val chat = updatedChats.firstOrNull { it.email.equals(item.sender, true) }
                             ?: ChatItem("mail-${item.sender.lowercase()}", contact?.title ?: item.senderName, item.sender, item.text, SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(item.timestamp))).also { updatedChats.add(0, it) }
                         val time = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(item.timestamp))
-                        updatedLines[chat.id] = (updatedLines[chat.id] ?: emptyList()) + ChatLine(item.id, item.text, false, time)
+                        val receivedFiles = item.attachments.map { ChatFile(it.name, it.path, it.mimeType) }
+                        updatedLines[chat.id] = (updatedLines[chat.id] ?: emptyList()) + ChatLine(item.id, item.text, false, time, receivedFiles)
                         updatedChats.removeAll { it.id == chat.id }; updatedChats.add(0, chat.copy(preview = item.text, time = time))
                         if (contact == null) updatedContacts.add(ChatItem("c-${item.sender}", item.senderName, item.sender, item.text, time))
                         count++
@@ -158,6 +190,7 @@ fun InreApp(themeMode: String, onThemeModeChange: (String) -> Unit) {
                 mailStatus = "Cuenta validada"
                 mailStatusDetail = message
                 mailConfigured = true
+                ensureSelfChat()
                 profileEmail = mail.email()
                 prefs.edit().putString("email", profileEmail).apply()
                 cu.inre.chat.data.scheduleNautaSync(context)
@@ -173,28 +206,32 @@ fun InreApp(themeMode: String, onThemeModeChange: (String) -> Unit) {
     fun sendLocal() {
         val target = selectedChat ?: return
         val value = composer.trim()
-        if (value.isEmpty()) return
+        val files = selectedAttachments
+        if (value.isEmpty() && files.isEmpty()) return
         if (target.group) { notice = "El envío a grupos aún no está disponible; Nauta permite por ahora chats individuales."; return }
         if (!mailValidated) { showMailSetup = true; notice = "Valida tu cuenta Nauta en Ajustes antes de enviar mensajes."; return }
         val now = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
         val lineId = System.currentTimeMillis().toString()
+        val displayFiles = files.map { ChatFile(it.name, "uri:${it.uri}", it.mimeType) }
+        val displayText = value.ifBlank { "📎 ${files.size} archivo(s)" }
         val updated = lines.toMutableMap()
-        updated[target.id] = (updated[target.id] ?: emptyList()) + ChatLine(lineId, value, true, now)
+        updated[target.id] = (updated[target.id] ?: emptyList()) + ChatLine(lineId, displayText, true, now, displayFiles)
         lines = updated
-        val current = target.copy(preview = value, time = now)
+        val current = target.copy(preview = displayText, time = now)
         chats = listOf(current) + chats.filterNot { it.id == current.id }
-        saveAll(); composer = ""
+        saveAll(); composer = ""; selectedAttachments = emptyList()
         mailBusy = true
-        notice = "Enviando por correo Nauta…"
+        notice = "Enviando mensaje y archivos por correo Nauta…"
         scope.launch {
-            val result = mail.send(target.email, profileName, value, lineId)
-            result.onSuccess { notice = "Mensaje enviado a ${target.email}. La entrega depende del servicio Nauta." }
+            val result = mail.send(target.email, profileName, value, lineId, files)
+            result.onSuccess { notice = "Enviado a ${target.email}. La entrega depende del servicio Nauta." }
                 .onFailure {
                     val queue = runCatching { JSONArray(prefs.getString("inre_outbox", "[]") ?: "[]") }.getOrElse { JSONArray() }
-                    queue.put(JSONObject().put("id", lineId).put("to", target.email).put("senderName", profileName).put("text", value))
+                    val filesJson = JSONArray().also { a -> files.forEach { a.put(JSONObject().put("uri", it.uri.toString()).put("name", it.name).put("mime", it.mimeType)) } }
+                    queue.put(JSONObject().put("id", lineId).put("to", target.email).put("senderName", profileName).put("text", value).put("attachments", filesJson))
                     prefs.edit().putString("inre_outbox", queue.toString()).apply()
                     cu.inre.chat.data.scheduleNautaSync(context)
-                    notice = "Sin conexión con Nauta. El mensaje quedó pendiente y se reintentará automáticamente."
+                    notice = "Sin conexión con Nauta. El mensaje y sus archivos quedaron pendientes para reintentar."
                 }
             mailBusy = false
         }
@@ -263,7 +300,18 @@ fun InreApp(themeMode: String, onThemeModeChange: (String) -> Unit) {
                             items(conversation, key = { it.id }) { line ->
                                 Row(Modifier.fillMaxWidth(), horizontalArrangement = if (line.mine) Arrangement.End else Arrangement.Start) {
                                     Column(Modifier.clip(RoundedCornerShape(18.dp)).background(if (line.mine) Color(0xFF7E202B) else MaterialTheme.colorScheme.surface).padding(horizontal = 14.dp, vertical = 9.dp).widthIn(max = 290.dp)) {
-                                        Text(line.text, color = if (line.mine) Color.White else MaterialTheme.colorScheme.onSurface)
+                                        if (line.text.isNotBlank()) Text(line.text, color = if (line.mine) Color.White else MaterialTheme.colorScheme.onSurface)
+                                        line.attachments.forEach { file ->
+                                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 5.dp)) {
+                                                Icon(Icons.Default.AttachFile, null, tint = if (line.mine) Color.White else InreRed, modifier = Modifier.size(16.dp))
+                                                Text(file.name, color = if (line.mine) Color.White else MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall, maxLines = 2, modifier = Modifier.clickable {
+                                                    runCatching {
+                                                        val uri = if (file.path.startsWith("uri:")) Uri.parse(file.path.removePrefix("uri:")) else FileProvider.getUriForFile(context, "${context.packageName}.files", File(file.path))
+                                                        context.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, file.mimeType.ifBlank { "*/*" }).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+                                                    }.onFailure { notice = "No se pudo abrir el archivo: ${it.message ?: "formato no compatible"}" }
+                                                })
+                                            }
+                                        }
                                         Text(line.time + if (line.mine) " · tú" else " · Nauta", style = MaterialTheme.typography.labelSmall, color = if (line.mine) Color.White.copy(alpha = .76f) else MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.align(Alignment.End))
                                     }
                                 }
@@ -271,8 +319,14 @@ fun InreApp(themeMode: String, onThemeModeChange: (String) -> Unit) {
                         }
                     }
                     if (notice.isNotBlank()) Text(notice, modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp), color = MaterialTheme.colorScheme.secondary, style = MaterialTheme.typography.labelSmall)
+                    if (selectedAttachments.isNotEmpty()) {
+                        Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant).padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text("${selectedAttachments.size} archivo(s): ${selectedAttachments.joinToString { it.name }.take(90)}", modifier = Modifier.weight(1f), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall, maxLines = 2)
+                            IconButton(onClick = { selectedAttachments = emptyList() }) { Icon(Icons.Default.Close, "Quitar adjuntos") }
+                        }
+                    }
                     Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).padding(9.dp), verticalAlignment = Alignment.CenterVertically) {
-                        IconButton(onClick = { notice = "El envío de archivos se incorporará con el transporte INRE." }) { Icon(Icons.Default.AttachFile, "Adjuntar") }
+                        IconButton(onClick = { attachmentPicker.launch(arrayOf("*/*")) }) { Icon(Icons.Default.AttachFile, "Adjuntar archivo") }
                         BasicTextField(
                             value = composer,
                             onValueChange = { composer = it },
@@ -373,14 +427,20 @@ fun InreApp(themeMode: String, onThemeModeChange: (String) -> Unit) {
                 val accountFieldColors = OutlinedTextFieldDefaults.colors(
                     focusedTextColor = MaterialTheme.colorScheme.onSurface,
                     unfocusedTextColor = MaterialTheme.colorScheme.onSurface,
+                    focusedContainerColor = Color.White,
+                    unfocusedContainerColor = Color.White,
+                    disabledContainerColor = MaterialTheme.colorScheme.surfaceVariant,
+                    disabledTextColor = MaterialTheme.colorScheme.onSurface.copy(alpha = .65f),
+                    focusedPlaceholderColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                    unfocusedPlaceholderColor = MaterialTheme.colorScheme.onSurfaceVariant,
                     focusedLabelColor = MaterialTheme.colorScheme.primary,
                     unfocusedLabelColor = MaterialTheme.colorScheme.onSurfaceVariant,
                     cursorColor = MaterialTheme.colorScheme.primary,
                     focusedBorderColor = MaterialTheme.colorScheme.primary,
                     unfocusedBorderColor = MaterialTheme.colorScheme.outline
                 )
-                OutlinedTextField(accountInput, { accountInput = it }, label = { Text("Correo Nauta") }, singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email), enabled = !mailBusy, colors = accountFieldColors)
-                OutlinedTextField(mailPassword, { mailPassword = it }, label = { Text("Contraseña Nauta") }, singleLine = true, enabled = !mailBusy, visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(), colors = accountFieldColors)
+                OutlinedTextField(accountInput, { accountInput = it }, label = { Text("Correo Nauta") }, singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email), enabled = !mailBusy, textStyle = TextStyle(color = MaterialTheme.colorScheme.onSurface), colors = accountFieldColors)
+                OutlinedTextField(mailPassword, { mailPassword = it }, label = { Text("Contraseña Nauta") }, singleLine = true, enabled = !mailBusy, visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(), textStyle = TextStyle(color = MaterialTheme.colorScheme.onSurface), colors = accountFieldColors)
                 if (mailBusy) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) { CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp); Text("Validando acceso a IMAP y SMTP…", style = MaterialTheme.typography.bodySmall) }
                 } else if (mailStatusDetail.isNotBlank()) {
@@ -404,6 +464,7 @@ fun InreApp(themeMode: String, onThemeModeChange: (String) -> Unit) {
                             mail.saveCredentials(clean, mailPassword)
                             mailConfigured = true
                             mailValidated = true
+                            ensureSelfChat()
                             mailStatus = "Cuenta validada"
                             mailStatusDetail = message
                             profileEmail = clean
@@ -722,14 +783,20 @@ private fun IntroArtwork(item: IntroPage, dark: Boolean) {
             val fieldColors = OutlinedTextFieldDefaults.colors(
                 focusedTextColor = MaterialTheme.colorScheme.onSurface,
                 unfocusedTextColor = MaterialTheme.colorScheme.onSurface,
+                focusedContainerColor = Color.White,
+                unfocusedContainerColor = Color.White,
+                disabledContainerColor = MaterialTheme.colorScheme.surfaceVariant,
+                disabledTextColor = MaterialTheme.colorScheme.onSurface.copy(alpha = .65f),
+                focusedPlaceholderColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                unfocusedPlaceholderColor = MaterialTheme.colorScheme.onSurfaceVariant,
                 focusedLabelColor = MaterialTheme.colorScheme.primary,
                 unfocusedLabelColor = MaterialTheme.colorScheme.onSurfaceVariant,
                 cursorColor = MaterialTheme.colorScheme.primary,
                 focusedBorderColor = MaterialTheme.colorScheme.primary,
                 unfocusedBorderColor = MaterialTheme.colorScheme.outline
             )
-            Spacer(Modifier.height(24.dp)); OutlinedTextField(name, onName, modifier = Modifier.fillMaxWidth(), label = { Text("Nombre visible") }, singleLine = true, colors = fieldColors)
-            Spacer(Modifier.height(10.dp)); OutlinedTextField(email, onEmail, modifier = Modifier.fillMaxWidth(), label = { Text("Correo Nauta (@nauta.cu)") }, singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email), colors = fieldColors)
+            Spacer(Modifier.height(24.dp)); OutlinedTextField(name, onName, modifier = Modifier.fillMaxWidth(), label = { Text("Nombre visible") }, singleLine = true, textStyle = TextStyle(color = MaterialTheme.colorScheme.onSurface), colors = fieldColors)
+            Spacer(Modifier.height(10.dp)); OutlinedTextField(email, onEmail, modifier = Modifier.fillMaxWidth(), label = { Text("Correo Nauta (@nauta.cu)") }, singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email), textStyle = TextStyle(color = MaterialTheme.colorScheme.onSurface), colors = fieldColors)
             Spacer(Modifier.height(18.dp)); Button(onClick = onContinue, modifier = Modifier.fillMaxWidth().height(54.dp), shape = RoundedCornerShape(17.dp)) { Text("Crear perfil local", fontWeight = FontWeight.Bold) }
             Spacer(Modifier.height(12.dp)); Text("Este paso crea un perfil en el dispositivo; todavía no verifica la cuenta ni activa el envío de mensajes.", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall)
         }
@@ -814,7 +881,7 @@ private fun IntroArtwork(item: IntroPage, dark: Boolean) {
 
 private fun loadChats(p: android.content.SharedPreferences): List<ChatItem> = runCatching { val a = JSONArray(p.getString("chats", "[]")); (0 until a.length()).map { val o = a.getJSONObject(it); ChatItem(o.getString("id"), o.getString("title"), o.optString("email") ?: "", o.optString("preview") ?: "", o.optString("time") ?: "", o.optBoolean("group")) } }.getOrDefault(emptyList())
 private fun loadContacts(p: android.content.SharedPreferences): List<ChatItem> = runCatching { val a = JSONArray(p.getString("contacts", "[]")); (0 until a.length()).map { val o = a.getJSONObject(it); ChatItem(o.getString("id"), o.getString("title"), o.getString("email"), o.optString("preview") ?: "", o.optString("time") ?: "") } }.getOrDefault(emptyList())
-private fun loadLines(p: android.content.SharedPreferences): Map<String, List<ChatLine>> = runCatching { val root = JSONObject(p.getString("lines", "{}")); root.keys().asSequence().associateWith { k -> val a = root.getJSONArray(k); (0 until a.length()).map { i -> val o = a.getJSONObject(i); ChatLine(o.getString("id"), o.getString("text"), o.getBoolean("mine"), o.getString("time")) } } }.getOrDefault(emptyMap())
+private fun loadLines(p: android.content.SharedPreferences): Map<String, List<ChatLine>> = runCatching { val root = JSONObject(p.getString("lines", "{}")); root.keys().asSequence().associateWith { k -> val a = root.getJSONArray(k); (0 until a.length()).map { i -> val o = a.getJSONObject(i); ChatLine(o.getString("id"), o.getString("text"), o.getBoolean("mine"), o.getString("time"), (o.optJSONArray("attachments") ?: JSONArray()).let { a -> (0 until a.length()).map { j -> a.getJSONObject(j).let { f -> ChatFile(f.optString("name"), f.optString("path"), f.optString("mime")) } } }) } } }.getOrDefault(emptyMap())
 private fun saveChats(p: android.content.SharedPreferences, items: List<ChatItem>) { val a = JSONArray(); items.forEach { a.put(JSONObject().put("id", it.id).put("title", it.title).put("email", it.email).put("preview", it.preview).put("time", it.time).put("group", it.group)) }; p.edit().putString("chats", a.toString()).apply() }
 private fun saveContacts(p: android.content.SharedPreferences, items: List<ChatItem>) { val a = JSONArray(); items.forEach { a.put(JSONObject().put("id", it.id).put("title", it.title).put("email", it.email).put("preview", it.preview).put("time", it.time)) }; p.edit().putString("contacts", a.toString()).apply() }
-private fun saveLines(p: android.content.SharedPreferences, items: Map<String, List<ChatLine>>) { val root = JSONObject(); items.forEach { (k, v) -> val a = JSONArray(); v.forEach { a.put(JSONObject().put("id", it.id).put("text", it.text).put("mine", it.mine).put("time", it.time)) }; root.put(k, a) }; p.edit().putString("lines", root.toString()).apply() }
+private fun saveLines(p: android.content.SharedPreferences, items: Map<String, List<ChatLine>>) { val root = JSONObject(); items.forEach { (k, v) -> val a = JSONArray(); v.forEach { a.put(JSONObject().put("id", it.id).put("text", it.text).put("mine", it.mine).put("time", it.time).put("attachments", JSONArray().also { files -> it.attachments.forEach { f -> files.put(JSONObject().put("name", f.name).put("path", f.path).put("mime", f.mimeType)) } })) }; root.put(k, a) }; p.edit().putString("lines", root.toString()).apply() }
