@@ -10,8 +10,8 @@ android {
         applicationId = "cu.inre.chat"
         minSdk = 23
         targetSdk = 35
-        versionCode = 14
-        versionName = "0.4.9"
+        versionCode = 16
+        versionName = "0.4.11"
     }
     buildFeatures { compose = true }
     packaging {
@@ -36,6 +36,7 @@ dependencies {
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
+    implementation("io.coil-kt:coil-compose:2.7.0")
     implementation("androidx.navigation:navigation-compose:2.8.5")
     implementation("androidx.datastore:datastore-preferences:1.1.1")
     implementation("androidx.room:room-runtime:2.6.1")

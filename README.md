@@ -1,4 +1,4 @@
-# INRE Chat 0.4.8 — Nauta, adjuntos, notas de voz y confirmaciones
+# INRE Chat 0.4.11 — almacenamiento, vistas previas y perfiles
 
 Proyecto Android nativo en Kotlin + Jetpack Compose. Conserva la interfaz roja/negra, la presentación inicial y la barra inferior flotante de la versión 0.3.3.
 
@@ -88,3 +88,26 @@ La edición del código y la comprobación de estructura del ZIP no equivalen a 
 - El estado de mensaje usa reloj mientras espera confirmación, una marca cuando la app del destinatario confirma la recepción y dos marcas azules cuando el destinatario abre esa conversación en INRE.
 - Las confirmaciones se transportan como mensajes de control INRE por Nauta SMTP/IMAP y se reintentan si la conexión falla. Para que las marcas de recibido/leído funcionen, ambos extremos deben utilizar INRE y tener sincronización Nauta activa. Leer el correo desde una aplicación externa no genera la confirmación de lectura de INRE.
 - Las marcas no equivalen a confirmaciones de entrega del operador ni garantizan lectura cuando el destinatario no utiliza INRE.
+
+
+## 0.4.10 – contraste de temas y campos de perfil
+- Los campos de nombre visible y correo del registro usan el color de superficie del tema activo, en lugar de forzar un fondo blanco en el tema oscuro.
+- Los campos de correo y contraseña de la configuración de cuenta usan los mismos colores semánticos del tema para texto, etiquetas, cursor, bordes y fondo.
+- Los textos secundarios de las pantallas inicial y de introducción utilizan `onSurfaceVariant` para conservar contraste en los temas claro y oscuro.
+- Se actualizó el artefacto de GitHub Actions a `INRE-Chat-0.4.10-debug`.
+
+## Verificación de 0.4.10
+Se revisó estáticamente el código de colores de la pantalla inicial, el registro de perfil y el diálogo de cuenta. El ZIP debe compilarse en GitHub Actions y probarse en un dispositivo en tema claro y oscuro; esta modificación no se considera compilada ni validada en dispositivo hasta completar esas pruebas.
+
+
+## 0.4.11 – archivos, miniaturas y fotos
+- Se incorporó almacenamiento público compartido en `INREchat/Imagenes`, `INREchat/Videos`, `INREchat/Documentos` y `INREchat/Audio` en Android 10 o posterior mediante MediaStore, sin permiso de acceso total.
+- En Android 6–9 se utiliza el almacenamiento externo privado de la aplicación para evitar permisos amplios.
+- Se añadieron ajustes de descarga automática independientes por tipo de archivo. En modo manual, los adjuntos recibidos muestran la acción Descargar.
+- Se añadieron vistas previas de imágenes y fotogramas de vídeo dentro de la conversación.
+- Se puede establecer una foto de perfil propia y fotos locales para cada conversación desde el icono de edición de su avatar.
+- La lista de chats muestra el estado del último mensaje propio (reloj, una palomita o dos azules).
+- Se conservan los ajustes de tema y las funciones existentes de la versión 0.4.10.
+
+## Verificación de 0.4.11
+El ZIP se somete a comprobación de integridad y se revisan estáticamente las rutas y llamadas añadidas. Esta sesión no dispone de Gradle/Android SDK para ejecutar `assembleDebug`; la compilación debe confirmarse en GitHub Actions y las vistas previas, permisos y descargas deben probarse en un teléfono real.

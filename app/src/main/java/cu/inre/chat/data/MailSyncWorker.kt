@@ -47,7 +47,21 @@ class MailSyncWorker(context: Context, params: WorkerParameters) : CoroutineWork
             else sentIds += item.optString("id")
         }
         prefs.edit().putString("inre_outbox", remaining.toString()).apply()
-        val incoming = transport.receive().getOrElse { return@withContext androidx.work.ListenableWorker.Result.retry() }
+        val incomingRaw = transport.receive().getOrElse { return@withContext androidx.work.ListenableWorker.Result.retry() }
+        val incoming = incomingRaw.map { item ->
+            if (item.kind == "status") item else item.copy(attachments = item.attachments.map { file ->
+                val auto = when {
+                    file.mimeType.startsWith("image/", true) -> prefs.getBoolean("download_images_auto", true)
+                    file.mimeType.startsWith("video/", true) -> prefs.getBoolean("download_videos_auto", true)
+                    file.mimeType.startsWith("audio/", true) -> prefs.getBoolean("download_audio_auto", false)
+                    else -> prefs.getBoolean("download_documents_auto", false)
+                }
+                val publicPath = if (auto && !InreStorage.isInPublicFolder(file.path)) runCatching {
+                    InreStorage.saveToPublicFolder(applicationContext, file.path, file.name, file.mimeType)
+                }.getOrDefault(file.path) else file.path
+                file.copy(path = publicPath)
+            })
+        }
         try {
             val root = JSONObject(prefs.getString("lines", "{}") ?: "{}")
             val chats = JSONArray(prefs.getString("chats", "[]") ?: "[]")

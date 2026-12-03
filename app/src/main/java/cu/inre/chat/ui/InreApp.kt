@@ -7,6 +7,15 @@ import android.media.MediaPlayer
 import android.os.Build
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.graphics.Bitmap
+import android.media.MediaMetadataRetriever
+import androidx.compose.foundation.Image
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import coil.compose.AsyncImage
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import cu.inre.chat.data.InreStorage
 import java.io.File
 import androidx.core.content.FileProvider
 import cu.inre.chat.data.NautaMailTransport
@@ -84,6 +93,12 @@ fun InreApp(themeMode: String, onThemeModeChange: (String) -> Unit) {
     var mailBusy by remember { mutableStateOf(false) }
     var profileName by remember { mutableStateOf(prefs.getString("name", "") ?: "") }
     var profileEmail by remember { mutableStateOf(prefs.getString("email", "") ?: "") }
+    var profileAvatarUri by remember { mutableStateOf(prefs.getString("profile_avatar_uri", null)) }
+    var avatarTargetId by remember { mutableStateOf<String?>(null) }
+    var downloadImagesAuto by remember { mutableStateOf(prefs.getBoolean("download_images_auto", true)) }
+    var downloadVideosAuto by remember { mutableStateOf(prefs.getBoolean("download_videos_auto", true)) }
+    var downloadDocumentsAuto by remember { mutableStateOf(prefs.getBoolean("download_documents_auto", false)) }
+    var downloadAudioAuto by remember { mutableStateOf(prefs.getBoolean("download_audio_auto", false)) }
     var onboardingDone by remember { mutableStateOf(prefs.getBoolean("profile_ready", false)) }
     // -1 bienvenida, 0..3 presentación, 4 registro, -2 presentación completada.
     var introPage by remember { mutableIntStateOf(if (onboardingDone) -2 else -1) }
@@ -92,6 +107,7 @@ fun InreApp(themeMode: String, onThemeModeChange: (String) -> Unit) {
     var tab by remember { mutableStateOf(MainTab.Chats) }
     var selectedChat by remember { mutableStateOf<ChatItem?>(null) }
     var chats by remember { mutableStateOf(loadChats(prefs)) }
+    var avatarUris by remember { mutableStateOf(chats.associate { it.id to (prefs.getString("chat_avatar_${it.id}", null) ?: "") }) }
     var contacts by remember { mutableStateOf(loadContacts(prefs)) }
     var lines by remember { mutableStateOf(loadLines(prefs)) }
     var composer by remember { mutableStateOf("") }
@@ -120,6 +136,20 @@ fun InreApp(themeMode: String, onThemeModeChange: (String) -> Unit) {
     val videoPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { appendPicked(it) }
     val documentPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { appendPicked(it) }
     val audioPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { appendPicked(it) }
+    val avatarPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            runCatching { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+            val target = avatarTargetId
+            if (target == null) {
+                profileAvatarUri = uri.toString()
+                prefs.edit().putString("profile_avatar_uri", profileAvatarUri).apply()
+            } else {
+                prefs.edit().putString("chat_avatar_$target", uri.toString()).apply()
+                avatarUris = avatarUris.toMutableMap().apply { put(target, uri.toString()) }
+            }
+        }
+        avatarTargetId = null
+    }
     var search by remember { mutableStateOf("") }
     var showAddContact by remember { mutableStateOf(false) }
     var showCreateGroup by remember { mutableStateOf(false) }
@@ -155,6 +185,27 @@ fun InreApp(themeMode: String, onThemeModeChange: (String) -> Unit) {
         val exists = (0 until queue.length()).any { i -> queue.optJSONObject(i)?.optString("id") == id && queue.optJSONObject(i)?.optString("kind") == kind && queue.optJSONObject(i)?.optString("to") == to }
         if (!exists) queue.put(JSONObject().put("to", to).put("kind", kind).put("id", id))
         prefs.edit().putString("inre_receipts", queue.toString()).apply()
+    }
+    fun setDownloadAuto(type: String, enabled: Boolean) {
+        when (type) {
+            "image" -> { downloadImagesAuto = enabled; prefs.edit().putBoolean("download_images_auto", enabled).apply() }
+            "video" -> { downloadVideosAuto = enabled; prefs.edit().putBoolean("download_videos_auto", enabled).apply() }
+            "document" -> { downloadDocumentsAuto = enabled; prefs.edit().putBoolean("download_documents_auto", enabled).apply() }
+            "audio" -> { downloadAudioAuto = enabled; prefs.edit().putBoolean("download_audio_auto", enabled).apply() }
+        }
+    }
+    fun downloadChatFile(chatId: String, file: ChatFile) {
+        if (InreStorage.isInPublicFolder(file.path)) { notice = "El archivo ya está guardado en INREchat."; return }
+        scope.launch(Dispatchers.IO) {
+            val result = runCatching { InreStorage.saveToPublicFolder(context, file.path, file.name, file.mimeType) }
+            kotlinx.coroutines.withContext(Dispatchers.Main) {
+                result.onSuccess { newPath ->
+                    lines = lines.mapValues { (_, list) -> list.map { line -> if (line.attachments.any { it.path == file.path && it.name == file.name }) line.copy(attachments = line.attachments.map { if (it.path == file.path && it.name == file.name) it.copy(path = newPath) else it }) else line } }
+                    saveAll()
+                    notice = "Guardado en INREchat/${InreStorage.folderFor(file.mimeType)}."
+                }.onFailure { notice = "No se pudo guardar el archivo: ${it.message ?: "error de almacenamiento"}" }
+            }
+        }
     }
     fun syncNauta() {
         if (!mailValidated || mailBusy) return
@@ -210,7 +261,16 @@ fun InreApp(themeMode: String, onThemeModeChange: (String) -> Unit) {
                             val chat = updatedChats.firstOrNull { it.id == chatId || (!ownMessage && it.email.equals(item.sender, true)) }
                                 ?: ChatItem(chatId, if (ownMessage) "Mis notas" else (contact?.title ?: item.senderName), item.sender, item.text, SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(item.timestamp))).also { updatedChats.add(0, it) }
                             val time = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(item.timestamp))
-                            val receivedFiles = item.attachments.map { ChatFile(it.name, it.path, it.mimeType) }
+                            val receivedFiles = item.attachments.map { saved ->
+                                val auto = when {
+                                    saved.mimeType.startsWith("image/", true) -> downloadImagesAuto
+                                    saved.mimeType.startsWith("video/", true) -> downloadVideosAuto
+                                    saved.mimeType.startsWith("audio/", true) -> downloadAudioAuto
+                                    else -> downloadDocumentsAuto
+                                }
+                                val path = if (auto && !InreStorage.isInPublicFolder(saved.path)) runCatching { InreStorage.saveToPublicFolder(context, saved.path, saved.name, saved.mimeType) }.getOrDefault(saved.path) else saved.path
+                                ChatFile(saved.name, path, saved.mimeType)
+                            }
                             updatedLines[chat.id] = (updatedLines[chat.id] ?: emptyList()) + ChatLine(item.id, item.text, false, time, receivedFiles)
                             updatedChats.removeAll { it.id == chat.id }; updatedChats.add(0, chat.copy(preview = item.text, time = time))
                             if (!ownMessage && contact == null) updatedContacts.add(ChatItem("c-${item.sender}", item.senderName, item.sender, item.text, time))
@@ -348,7 +408,7 @@ fun InreApp(themeMode: String, onThemeModeChange: (String) -> Unit) {
                 Column(Modifier.fillMaxSize().imePadding()) {
                     Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).padding(horizontal = 12.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                         IconButton(onClick = { selectedChat = null; notice = "" }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Volver") }
-                        Avatar(target.title, 42)
+                        Avatar(target.title, 42, avatarUris[target.id])
                         Column(Modifier.weight(1f).padding(start = 10.dp)) {
                             Text(target.title, fontWeight = FontWeight.SemiBold)
                             Text(if (target.group) "Grupo · envío aún no disponible" else target.email, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -370,21 +430,38 @@ fun InreApp(themeMode: String, onThemeModeChange: (String) -> Unit) {
                                         if (line.text.isNotBlank()) Text(line.text, color = if (line.mine) Color.White else MaterialTheme.colorScheme.onSurface)
                                         line.attachments.forEach { file ->
                                             if (file.mimeType.startsWith("audio/", true)) {
-                                                VoiceNoteAttachment(file, line.mine) { notice = it }
-                                            } else {
-                                                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 5.dp)) {
-                                                    val fileIcon = when {
-                                                        file.mimeType.startsWith("image/") -> Icons.Default.Image
-                                                        file.mimeType.startsWith("video/") -> Icons.Default.Videocam
-                                                        else -> Icons.Default.Description
+                                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                                    VoiceNoteAttachment(file, line.mine) { notice = it }
+                                                    if (!InreStorage.isInPublicFolder(file.path) && !line.mine) {
+                                                        IconButton(onClick = { downloadChatFile(target.id, file) }) { Icon(Icons.Default.Download, "Guardar audio en INREchat", tint = if (line.mine) Color.White else InreRed) }
                                                     }
-                                                    Icon(fileIcon, null, tint = if (line.mine) Color.White else InreRed, modifier = Modifier.size(16.dp))
-                                                    Text(file.name, color = if (line.mine) Color.White else MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall, maxLines = 2, modifier = Modifier.clickable {
-                                                        runCatching {
-                                                            val uri = if (file.path.startsWith("uri:")) Uri.parse(file.path.removePrefix("uri:")) else FileProvider.getUriForFile(context, "${context.packageName}.files", File(file.path))
-                                                            context.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, file.mimeType.ifBlank { "*/*" }).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
-                                                        }.onFailure { notice = "No se pudo abrir el archivo: ${it.message ?: "formato no compatible"}" }
-                                                    })
+                                                }
+                                            } else {
+                                                val downloaded = InreStorage.isInPublicFolder(file.path) || file.path.startsWith("uri:")
+                                                if (file.mimeType.startsWith("image/", true) || file.mimeType.startsWith("video/", true)) {
+                                                    MediaAttachmentPreview(file, line.mine, downloaded,
+                                                        onDownload = { downloadChatFile(target.id, file) },
+                                                        onOpen = {
+                                                            runCatching {
+                                                                val uri = when {
+                                                                    file.path.startsWith("uri:") -> Uri.parse(file.path.removePrefix("uri:"))
+                                                                    file.path.startsWith("content://") -> Uri.parse(file.path)
+                                                                    else -> FileProvider.getUriForFile(context, "${context.packageName}.files", File(file.path))
+                                                                }
+                                                                context.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, file.mimeType.ifBlank { "*/*" }).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+                                                            }.onFailure { notice = "No se pudo abrir el archivo: ${it.message ?: "formato no compatible"}" }
+                                                        })
+                                                } else {
+                                                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 5.dp)) {
+                                                        Icon(Icons.Default.Description, null, tint = if (line.mine) Color.White else InreRed, modifier = Modifier.size(16.dp))
+                                                        Text(file.name, color = if (line.mine) Color.White else MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall, maxLines = 2, modifier = Modifier.weight(1f).clickable {
+                                                            runCatching {
+                                                                val uri = if (file.path.startsWith("content://")) Uri.parse(file.path) else FileProvider.getUriForFile(context, "${context.packageName}.files", File(file.path))
+                                                                context.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, file.mimeType.ifBlank { "*/*" }).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+                                                            }.onFailure { notice = "No se pudo abrir el archivo: ${it.message ?: "formato no compatible"}" }
+                                                        })
+                                                        if (!downloaded && !line.mine) IconButton(onClick = { downloadChatFile(target.id, file) }) { Icon(Icons.Default.Download, "Descargar", tint = if (line.mine) Color.White else InreRed) }
+                                                    }
                                                 }
                                             }
                                         }
@@ -460,7 +537,7 @@ fun InreApp(themeMode: String, onThemeModeChange: (String) -> Unit) {
                     Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp, top = 18.dp, bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) { Text("INRE", fontSize = 27.sp, fontWeight = FontWeight.Black, letterSpacing = 1.4.sp); Text("CHAT", color = InreRed, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 3.sp) }
                         IconButton(onClick = { if (!mailValidated) { if (mailConfigured) validateSavedAccount() else showMailSetup = true } else syncNauta() }) { Icon(if (mailBusy) Icons.Default.Sync else Icons.Default.Sync, "Sincronizar") }
-                        Avatar(profileName, 38)
+                        Avatar(profileName, 38, profileAvatarUri)
                     }
                     if (notice.isNotBlank()) Text(notice, modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 4.dp), color = MaterialTheme.colorScheme.secondary, style = MaterialTheme.typography.labelSmall)
                     AnimatedContent(
@@ -470,7 +547,8 @@ fun InreApp(themeMode: String, onThemeModeChange: (String) -> Unit) {
                         label = "tab"
                     ) { current ->
                         when (current) {
-                            MainTab.Chats -> ChatsPage(chats, search, { search = it }, { selectedChat = it }, { tab = MainTab.Contacts })
+                            MainTab.Chats -> ChatsPage(chats, lines, search, { search = it }, { selectedChat = it }, { tab = MainTab.Contacts },
+                                { item -> avatarTargetId = item.id; avatarPicker.launch(arrayOf("image/*")) }, avatarUris)
                             MainTab.Contacts -> ContactsPage(contacts, search, { search = it }, { openContact(it) }, { showAddContact = true })
                             MainTab.Groups -> GroupsPage(chats.filter { it.group }, { selectedChat = it }, { showCreateGroup = true })
                             MainTab.Settings -> SettingsPage(profileName, if (mailConfigured) mail.email() else profileEmail, themeMode, onThemeModeChange, mailConfigured, mailValidated, mailStatus, mailStatusDetail, mailBusy,
@@ -479,7 +557,9 @@ fun InreApp(themeMode: String, onThemeModeChange: (String) -> Unit) {
                             { if (mailValidated) syncNauta() else { notice = "Primero valida tu cuenta Nauta."; if (!mailConfigured) showMailSetup = true } },
                             { notice = if (mailValidated) "Cuenta Nauta validada: ${mail.email()}." else "Estado de Nauta: $mailStatus. $mailStatusDetail" },
                             { introPage = -1 },
-                            { prefs.edit().clear().apply(); mail.clearCredentials(); cu.inre.chat.data.cancelNautaSync(context); mailConfigured = false; mailValidated = false; mailStatus = "Cuenta Nauta sin configurar"; mailStatusDetail = ""; chats = emptyList(); contacts = emptyList(); lines = emptyMap(); profileName = ""; profileEmail = ""; onboardingDone = false; introPage = -1 })
+                            { prefs.edit().clear().apply(); mail.clearCredentials(); cu.inre.chat.data.cancelNautaSync(context); mailConfigured = false; mailValidated = false; mailStatus = "Cuenta Nauta sin configurar"; mailStatusDetail = ""; chats = emptyList(); contacts = emptyList(); lines = emptyMap(); profileName = ""; profileEmail = ""; profileAvatarUri = null; avatarUris = emptyMap(); onboardingDone = false; introPage = -1 },
+                            profileAvatarUri, { avatarTargetId = null; avatarPicker.launch(arrayOf("image/*")) },
+                            downloadImagesAuto, downloadVideosAuto, downloadDocumentsAuto, downloadAudioAuto, ::setDownloadAuto)
                         }
                     }
                     Surface(
@@ -544,14 +624,15 @@ fun InreApp(themeMode: String, onThemeModeChange: (String) -> Unit) {
                 val accountFieldColors = OutlinedTextFieldDefaults.colors(
                     focusedTextColor = MaterialTheme.colorScheme.onSurface,
                     unfocusedTextColor = MaterialTheme.colorScheme.onSurface,
-                    focusedContainerColor = Color.White,
-                    unfocusedContainerColor = Color.White,
+                    focusedContainerColor = MaterialTheme.colorScheme.surface,
+                    unfocusedContainerColor = MaterialTheme.colorScheme.surface,
                     disabledContainerColor = MaterialTheme.colorScheme.surfaceVariant,
                     disabledTextColor = MaterialTheme.colorScheme.onSurface.copy(alpha = .65f),
                     focusedPlaceholderColor = MaterialTheme.colorScheme.onSurfaceVariant,
                     unfocusedPlaceholderColor = MaterialTheme.colorScheme.onSurfaceVariant,
                     focusedLabelColor = MaterialTheme.colorScheme.primary,
                     unfocusedLabelColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                    disabledLabelColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .60f),
                     cursorColor = MaterialTheme.colorScheme.primary,
                     focusedBorderColor = MaterialTheme.colorScheme.primary,
                     unfocusedBorderColor = MaterialTheme.colorScheme.outline
@@ -710,7 +791,7 @@ private fun Welcome(
 
         Text(
             "INRE Chat",
-            color = colors.onBackground.copy(alpha = 0.68f),
+            color = colors.onSurfaceVariant,
             style = MaterialTheme.typography.labelSmall
         )
     }
@@ -766,7 +847,7 @@ private fun Intro(
         Text(
             item.description,
             style = MaterialTheme.typography.bodyLarge,
-            color = colors.secondary
+            color = colors.onSurfaceVariant
         )
 
         Spacer(Modifier.height(28.dp))
@@ -900,14 +981,15 @@ private fun IntroArtwork(item: IntroPage, dark: Boolean) {
             val fieldColors = OutlinedTextFieldDefaults.colors(
                 focusedTextColor = MaterialTheme.colorScheme.onSurface,
                 unfocusedTextColor = MaterialTheme.colorScheme.onSurface,
-                focusedContainerColor = Color.White,
-                unfocusedContainerColor = Color.White,
+                focusedContainerColor = MaterialTheme.colorScheme.surface,
+                unfocusedContainerColor = MaterialTheme.colorScheme.surface,
                 disabledContainerColor = MaterialTheme.colorScheme.surfaceVariant,
                 disabledTextColor = MaterialTheme.colorScheme.onSurface.copy(alpha = .65f),
                 focusedPlaceholderColor = MaterialTheme.colorScheme.onSurfaceVariant,
                 unfocusedPlaceholderColor = MaterialTheme.colorScheme.onSurfaceVariant,
                 focusedLabelColor = MaterialTheme.colorScheme.primary,
                 unfocusedLabelColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                disabledLabelColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .60f),
                 cursorColor = MaterialTheme.colorScheme.primary,
                 focusedBorderColor = MaterialTheme.colorScheme.primary,
                 unfocusedBorderColor = MaterialTheme.colorScheme.outline
@@ -920,12 +1002,45 @@ private fun IntroArtwork(item: IntroPage, dark: Boolean) {
     }
 }
 
-@Composable private fun ChatsPage(chats: List<ChatItem>, search: String, onSearch: (String) -> Unit, onOpen: (ChatItem) -> Unit, onFindContacts: () -> Unit) {
+@Composable private fun ChatsPage(
+    chats: List<ChatItem>, lines: Map<String, List<ChatLine>>, search: String,
+    onSearch: (String) -> Unit, onOpen: (ChatItem) -> Unit, onFindContacts: () -> Unit,
+    onChooseAvatar: (ChatItem) -> Unit, avatarUris: Map<String, String>
+) {
     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
         OutlinedTextField(search, onSearch, Modifier.fillMaxWidth(), placeholder = { Text("Buscar conversaciones") }, leadingIcon = { Icon(Icons.Default.Search, null) }, singleLine = true, shape = RoundedCornerShape(16.dp))
         Spacer(Modifier.height(14.dp)); Text("MENSAJES", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, letterSpacing = 1.5.sp)
         if (chats.isEmpty()) EmptyState(Icons.Default.Forum, "Tus conversaciones empiezan aquí", "Añade un contacto para preparar tu primer chat.", "Ver contactos", onFindContacts)
-        else LazyColumn(verticalArrangement = Arrangement.spacedBy(4.dp)) { items(chats.filter { it.title.contains(search, true) || it.preview.contains(search, true) }, key = { it.id }) { item -> Row(Modifier.fillMaxWidth().clickable { onOpen(item) }.padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) { Avatar(item.title, 52); Column(Modifier.weight(1f).padding(start = 12.dp)) { Row(verticalAlignment = Alignment.CenterVertically) { Text(item.title, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f)); Text(item.time, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }; Text(item.preview, maxLines = 1, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall) }; if (item.group) Icon(Icons.Default.Groups, null, tint = InreRed, modifier = Modifier.padding(start = 8.dp)) } } }
+        else LazyColumn(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            items(chats.filter { it.title.contains(search, true) || it.preview.contains(search, true) }, key = { it.id }) { item ->
+                val last = lines[item.id]?.lastOrNull()?.takeIf { it.mine }
+                Row(Modifier.fillMaxWidth().clickable { onOpen(item) }.padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Box {
+                        Avatar(item.title, 52, avatarUris[item.id])
+                        IconButton(onClick = { onChooseAvatar(item) }, modifier = Modifier.align(Alignment.BottomEnd).size(20.dp)) {
+                            Icon(Icons.Default.Edit, "Cambiar foto de ${item.title}", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(13.dp))
+                        }
+                    }
+                    Column(Modifier.weight(1f).padding(start = 12.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(item.title, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f), maxLines = 1)
+                            Text(item.time, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(item.preview, maxLines = 1, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                            if (last != null) {
+                                when (last.status) {
+                                    "read" -> Icon(Icons.Default.DoneAll, "Leído", tint = Color(0xFF2695D5), modifier = Modifier.size(16.dp))
+                                    "delivered" -> Icon(Icons.Default.Check, "Recibido", tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(15.dp))
+                                    else -> Icon(Icons.Default.Schedule, "Pendiente", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(15.dp))
+                                }
+                            }
+                        }
+                    }
+                    if (item.group) Icon(Icons.Default.Groups, null, tint = InreRed, modifier = Modifier.padding(start = 8.dp))
+                }
+            }
+        }
     }
 }
 @Composable private fun ContactsPage(contacts: List<ChatItem>, search: String, onSearch: (String) -> Unit, onOpen: (ChatItem) -> Unit, onAdd: () -> Unit) {
@@ -938,17 +1053,21 @@ private fun IntroArtwork(item: IntroPage, dark: Boolean) {
     name: String, email: String, theme: String, onTheme: (String) -> Unit,
     mailConfigured: Boolean, mailValidated: Boolean, mailStatus: String, mailStatusDetail: String, mailBusy: Boolean,
     onMailConfig: () -> Unit, onValidate: () -> Unit, onSync: () -> Unit, onInfo: () -> Unit,
-    onReplayIntro: () -> Unit, onReset: () -> Unit
+    onReplayIntro: () -> Unit, onReset: () -> Unit,
+    profileAvatarUri: String?, onChooseProfileAvatar: () -> Unit,
+    downloadImagesAuto: Boolean, downloadVideosAuto: Boolean, downloadDocumentsAuto: Boolean, downloadAudioAuto: Boolean,
+    onDownloadAuto: (String, Boolean) -> Unit
 ) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp)) {
         Text("Ajustes", fontSize = 23.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(18.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Avatar(name, 58)
-            Column(Modifier.padding(start = 12.dp)) {
+            Box(Modifier.clickable { onChooseProfileAvatar() }) { Avatar(name, 58, profileAvatarUri) }
+            Column(Modifier.weight(1f).padding(start = 12.dp)) {
                 Text(name, fontWeight = FontWeight.Bold)
                 Text(email, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
             }
+            TextButton(onClick = onChooseProfileAvatar) { Text("Cambiar foto") }
         }
         HorizontalDivider(Modifier.padding(vertical = 18.dp))
         Text("APARIENCIA", color = InreRed, style = MaterialTheme.typography.labelSmall, letterSpacing = 1.4.sp)
@@ -982,6 +1101,13 @@ private fun IntroArtwork(item: IntroPage, dark: Boolean) {
             }
         }
         Spacer(Modifier.height(14.dp))
+        Text("DESCARGA AUTOMÁTICA", color = InreRed, style = MaterialTheme.typography.labelSmall, letterSpacing = 1.1.sp)
+        Text("Activa la descarga automática por tipo. Si está desactivada, el archivo queda disponible en el chat y se guarda en INREchat al pulsar la flecha.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(vertical = 6.dp))
+        DownloadSettingRow("Imágenes", downloadImagesAuto) { onDownloadAuto("image", it) }
+        DownloadSettingRow("Vídeos", downloadVideosAuto) { onDownloadAuto("video", it) }
+        DownloadSettingRow("Documentos", downloadDocumentsAuto) { onDownloadAuto("document", it) }
+        DownloadSettingRow("Audio", downloadAudioAuto) { onDownloadAuto("audio", it) }
+        Spacer(Modifier.height(14.dp))
         Text("PRIVACIDAD Y ALMACENAMIENTO", color = InreRed, style = MaterialTheme.typography.labelSmall, letterSpacing = 1.1.sp)
         Text("La contraseña se almacena cifrada en este dispositivo. La validación comprueba el acceso a IMAP y SMTP. Si el servidor heredado de Nauta no ofrece STARTTLS, la conexión podría no estar cifrada; utiliza una contraseña exclusiva para el correo.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(vertical = 8.dp))
         OutlinedButton(onClick = onInfo, modifier = Modifier.fillMaxWidth()) { Icon(Icons.Default.Info, null); Spacer(Modifier.width(8.dp)); Text("Estado de conexión") }
@@ -994,7 +1120,68 @@ private fun IntroArtwork(item: IntroPage, dark: Boolean) {
 }
 
 @Composable private fun EmptyState(icon: androidx.compose.ui.graphics.vector.ImageVector, title: String, detail: String, action: String, onAction: () -> Unit) { Column(Modifier.fillMaxWidth().padding(top = 70.dp), horizontalAlignment = Alignment.CenterHorizontally) { Box(Modifier.size(76.dp).clip(CircleShape).background(InreRed.copy(alpha = .13f)), contentAlignment = Alignment.Center) { Icon(icon, null, tint = InreRed, modifier = Modifier.size(34.dp)) }; Spacer(Modifier.height(18.dp)); Text(title, fontWeight = FontWeight.Bold, fontSize = 18.sp); Text(detail, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 6.dp, bottom = 18.dp)); Button(onClick = onAction, shape = RoundedCornerShape(14.dp)) { Text(action) } } }
-@Composable private fun Avatar(label: String, size: Int) { val letter = label.trim().firstOrNull()?.uppercase() ?: "I"; Box(Modifier.size(size.dp).clip(CircleShape).background(Brush.linearGradient(listOf(InreRed, Color(0xFF681D2A)))), contentAlignment = Alignment.Center) { Text(letter, color = Color.White, fontSize = (size / 2.3).sp, fontWeight = FontWeight.Bold) } }
+@Composable private fun Avatar(label: String, size: Int, imageUri: String? = null) {
+    val letter = label.trim().firstOrNull()?.uppercase() ?: "I"
+    Box(Modifier.size(size.dp).clip(CircleShape).background(Brush.linearGradient(listOf(InreRed, Color(0xFF681D2A)))), contentAlignment = Alignment.Center) {
+        if (!imageUri.isNullOrBlank()) AsyncImage(model = imageUri, contentDescription = "Foto de perfil de $label", modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+        else Text(letter, color = Color.White, fontSize = (size / 2.3).sp, fontWeight = FontWeight.Bold)
+    }
+}
+
+@Composable private fun DownloadSettingRow(label: String, checked: Boolean, onChecked: (Boolean) -> Unit) {
+    Row(Modifier.fillMaxWidth().padding(vertical = 3.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(label, Modifier.weight(1f), color = MaterialTheme.colorScheme.onSurface)
+        Switch(checked = checked, onCheckedChange = onChecked)
+    }
+}
+
+@Composable private fun MediaAttachmentPreview(
+    file: ChatFile, mine: Boolean, downloaded: Boolean, onDownload: () -> Unit, onOpen: () -> Unit
+) {
+    val isVideo = file.mimeType.startsWith("video/", true)
+    var videoFrame by remember(file.path) { mutableStateOf<Bitmap?>(null) }
+    val context = LocalContext.current
+    LaunchedEffect(file.path, isVideo, downloaded) {
+        if (isVideo && downloaded) {
+            videoFrame = withContext(Dispatchers.IO) {
+                runCatching {
+                    val retriever = MediaMetadataRetriever()
+                    try {
+                        when {
+                            file.path.startsWith("uri:") -> retriever.setDataSource(context, Uri.parse(file.path.removePrefix("uri:")))
+                            file.path.startsWith("content://") -> retriever.setDataSource(context, Uri.parse(file.path))
+                            else -> retriever.setDataSource(file.path)
+                        }
+                        retriever.getFrameAtTime(1_000_000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    } finally { retriever.release() }
+                }.getOrNull()
+            }
+        }
+    }
+    Column(Modifier.fillMaxWidth().padding(top = 7.dp)) {
+        Box(Modifier.fillMaxWidth().heightIn(min = 74.dp, max = 210.dp).clip(RoundedCornerShape(13.dp)).background(if (mine) Color.White.copy(alpha = .10f) else MaterialTheme.colorScheme.surfaceVariant).clickable(enabled = downloaded) { onOpen() }, contentAlignment = Alignment.Center) {
+            if (!downloaded) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(16.dp)) {
+                    Icon(if (isVideo) Icons.Default.Videocam else Icons.Default.Image, null, tint = if (mine) Color.White else InreRed, modifier = Modifier.size(30.dp))
+                    Text(if (isVideo) "Vídeo pendiente de descarga" else "Imagen pendiente de descarga", color = if (mine) Color.White else MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.bodySmall)
+                    Text(file.name, color = if (mine) Color.White.copy(alpha = .8f) else MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                    Text("↓ Descargar", color = if (mine) Color.White else InreRed, style = MaterialTheme.typography.labelMedium, modifier = Modifier.clickable { onDownload() }.padding(top = 4.dp))
+                }
+            } else if (isVideo) {
+                if (videoFrame != null) Image(videoFrame!!.asImageBitmap(), contentDescription = "Vista previa de ${file.name}", modifier = Modifier.fillMaxWidth().heightIn(max = 210.dp), contentScale = ContentScale.Crop)
+                else Icon(Icons.Default.Videocam, null, tint = if (mine) Color.White else InreRed, modifier = Modifier.size(40.dp))
+                Box(Modifier.align(Alignment.Center).size(46.dp).clip(CircleShape).background(Color.Black.copy(alpha = .58f)), contentAlignment = Alignment.Center) { Icon(Icons.Default.PlayArrow, "Reproducir vídeo", tint = Color.White, modifier = Modifier.size(32.dp)) }
+            } else {
+                AsyncImage(model = when { file.path.startsWith("uri:") -> Uri.parse(file.path.removePrefix("uri:")); file.path.startsWith("content://") -> Uri.parse(file.path); else -> File(file.path) }, contentDescription = "Vista previa de ${file.name}", modifier = Modifier.fillMaxWidth().heightIn(max = 210.dp), contentScale = ContentScale.Crop)
+            }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(file.name, color = if (mine) Color.White.copy(alpha = .86f) else MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall, maxLines = 1, modifier = Modifier.weight(1f))
+            if (!downloaded) IconButton(onClick = onDownload) { Icon(Icons.Default.Download, "Descargar ${file.name}", tint = if (mine) Color.White else InreRed) }
+            else if (isVideo) Text("Tocar para reproducir", color = if (mine) Color.White else MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelSmall)
+        }
+    }
+}
 
 @Composable
 private fun VoiceNoteAttachment(file: ChatFile, mine: Boolean, onError: (String) -> Unit) {
@@ -1015,8 +1202,11 @@ private fun VoiceNoteAttachment(file: ChatFile, mine: Boolean, onError: (String)
             } else {
                 runCatching {
                     player?.release()
-                    val uri = if (file.path.startsWith("uri:")) Uri.parse(file.path.removePrefix("uri:"))
-                        else FileProvider.getUriForFile(context, "${context.packageName}.files", File(file.path))
+                    val uri = when {
+                        file.path.startsWith("uri:") -> Uri.parse(file.path.removePrefix("uri:"))
+                        file.path.startsWith("content://") -> Uri.parse(file.path)
+                        else -> FileProvider.getUriForFile(context, "${context.packageName}.files", File(file.path))
+                    }
                     val mp = MediaPlayer()
                     mp.setDataSource(context, uri)
                     mp.setOnPreparedListener { it.start(); playing = true }
