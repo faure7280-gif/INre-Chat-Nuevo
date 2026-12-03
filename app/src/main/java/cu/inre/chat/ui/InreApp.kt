@@ -2,6 +2,9 @@ package cu.inre.chat.ui
 
 import android.content.Context
 import android.content.Intent
+import android.media.MediaRecorder
+import android.media.MediaPlayer
+import android.os.Build
 import android.net.Uri
 import android.provider.OpenableColumns
 import java.io.File
@@ -54,7 +57,7 @@ import java.util.Locale
 
 private data class ChatItem(val id: String, val title: String, val email: String, val preview: String, val time: String, val group: Boolean = false)
 private data class ChatFile(val name: String, val path: String, val mimeType: String)
-private data class ChatLine(val id: String, val text: String, val mine: Boolean, val time: String, val attachments: List<ChatFile> = emptyList())
+private data class ChatLine(val id: String, val text: String, val mine: Boolean, val time: String, val attachments: List<ChatFile> = emptyList(), val status: String = if (mine) "pending" else "received")
 private enum class MainTab { Chats, Contacts, Groups, Settings }
 
 private data class IntroPage(
@@ -65,6 +68,7 @@ private data class IntroPage(
 
 private val InreRed = Color(0xFFE32636)
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun InreApp(themeMode: String, onThemeModeChange: (String) -> Unit) {
     val context = LocalContext.current
@@ -92,13 +96,29 @@ fun InreApp(themeMode: String, onThemeModeChange: (String) -> Unit) {
     var lines by remember { mutableStateOf(loadLines(prefs)) }
     var composer by remember { mutableStateOf("") }
     var selectedAttachments by remember { mutableStateOf<List<NautaMailTransport.OutgoingAttachment>>(emptyList()) }
-    val attachmentPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-        selectedAttachments = uris.map { uri ->
+    var showAttachSheet by remember { mutableStateOf(false) }
+    var recording by remember { mutableStateOf(false) }
+    var recorder by remember { mutableStateOf<MediaRecorder?>(null) }
+    var voiceFile by remember { mutableStateOf<File?>(null) }
+    DisposableEffect(recording, recorder) {
+        onDispose { if (recording) runCatching { recorder?.stop(); recorder?.release() } }
+    }
+    val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) startVoiceRecording(context, onStarted = { r, f -> recorder = r; voiceFile = f; recording = true }, onError = { notice = it })
+        else notice = "INRE necesita permiso de micrófono para grabar notas de voz."
+    }
+    fun appendPicked(uris: List<Uri>) {
+        val additions = uris.map { uri ->
             runCatching { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
             val name = runCatching { context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c -> if (c.moveToFirst()) c.getString(0) else null } }.getOrNull() ?: "archivo"
             NautaMailTransport.OutgoingAttachment(uri, name, context.contentResolver.getType(uri) ?: "application/octet-stream")
         }
+        selectedAttachments = selectedAttachments + additions
     }
+    val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { appendPicked(it) }
+    val videoPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { appendPicked(it) }
+    val documentPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { appendPicked(it) }
+    val audioPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { appendPicked(it) }
     var search by remember { mutableStateOf("") }
     var showAddContact by remember { mutableStateOf(false) }
     var showCreateGroup by remember { mutableStateOf(false) }
@@ -130,10 +150,23 @@ fun InreApp(themeMode: String, onThemeModeChange: (String) -> Unit) {
         if (existing == null) { chats = listOf(stable) + chats; saveAll() }
         selectedChat = stable
     }
+    fun queueReceipt(to: String, kind: String, id: String) {
+        val queue = runCatching { JSONArray(prefs.getString("inre_receipts", "[]") ?: "[]") }.getOrElse { JSONArray() }
+        val exists = (0 until queue.length()).any { i -> queue.optJSONObject(i)?.optString("id") == id && queue.optJSONObject(i)?.optString("kind") == kind && queue.optJSONObject(i)?.optString("to") == to }
+        if (!exists) queue.put(JSONObject().put("to", to).put("kind", kind).put("id", id))
+        prefs.edit().putString("inre_receipts", queue.toString()).apply()
+    }
     fun syncNauta() {
         if (!mailValidated || mailBusy) return
         mailBusy = true
         scope.launch {
+            val receipts = runCatching { JSONArray(prefs.getString("inre_receipts", "[]") ?: "[]") }.getOrElse { JSONArray() }
+            val receiptsPending = JSONArray()
+            for (i in 0 until receipts.length()) {
+                val receipt = receipts.optJSONObject(i) ?: continue
+                if (mail.sendReceipt(receipt.optString("to"), receipt.optString("kind"), receipt.optString("id")).isFailure) receiptsPending.put(receipt)
+            }
+            prefs.edit().putString("inre_receipts", receiptsPending.toString()).apply()
             val pending = runCatching { JSONArray(prefs.getString("inre_outbox", "[]") ?: "[]") }.getOrElse { JSONArray() }
             val stillPending = JSONArray()
             for (i in 0 until pending.length()) {
@@ -147,6 +180,11 @@ fun InreApp(themeMode: String, onThemeModeChange: (String) -> Unit) {
                 }
                 val sent = mail.send(item.optString("to") ?: "", item.optString("senderName") ?: "", item.optString("text") ?: "", item.optString("id") ?: "", queuedFiles)
                 if (sent.isFailure) stillPending.put(item)
+                else {
+                    val id = item.optString("id")
+                    lines = lines.mapValues { (_, list) -> list.map { line -> if (line.id == id) line.copy(status = "sent") else line } }
+                    saveLines(prefs, lines)
+                }
             }
             prefs.edit().putString("inre_outbox", stillPending.toString()).apply()
             val result = mail.receive()
@@ -156,17 +194,29 @@ fun InreApp(themeMode: String, onThemeModeChange: (String) -> Unit) {
                 var updatedContacts = contacts.toMutableList()
                 var count = 0
                 incoming.forEach { item ->
-                    val duplicate = updatedLines.values.flatten().any { it.id == item.id }
-                    if (!duplicate) {
-                        val contact = updatedContacts.firstOrNull { it.email.equals(item.sender, true) }
-                        val chat = updatedChats.firstOrNull { it.email.equals(item.sender, true) }
-                            ?: ChatItem("mail-${item.sender.lowercase()}", contact?.title ?: item.senderName, item.sender, item.text, SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(item.timestamp))).also { updatedChats.add(0, it) }
-                        val time = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(item.timestamp))
-                        val receivedFiles = item.attachments.map { ChatFile(it.name, it.path, it.mimeType) }
-                        updatedLines[chat.id] = (updatedLines[chat.id] ?: emptyList()) + ChatLine(item.id, item.text, false, time, receivedFiles)
-                        updatedChats.removeAll { it.id == chat.id }; updatedChats.add(0, chat.copy(preview = item.text, time = time))
-                        if (contact == null) updatedContacts.add(ChatItem("c-${item.sender}", item.senderName, item.sender, item.text, time))
-                        count++
+                    if (item.kind == "status") {
+                        updatedLines.entries.forEach { entry ->
+                            entry.setValue(entry.value.map { line -> if (line.id == item.id && line.mine) line.copy(status = if (item.referenceId == "read") "read" else "delivered") else line })
+                        }
+                    } else {
+                        val duplicate = updatedLines.values.flatten().any { it.id == item.id }
+                        val ownMessage = item.sender.equals(mail.email(), true)
+                        if (duplicate && ownMessage) {
+                            updatedLines.entries.forEach { entry -> entry.setValue(entry.value.map { line -> if (line.id == item.id && line.mine) line.copy(status = "read") else line }) }
+                        }
+                        if (!duplicate) {
+                            val contact = updatedContacts.firstOrNull { it.email.equals(item.sender, true) }
+                            val chatId = if (ownMessage) "self-${mail.email()}" else "mail-${item.sender.lowercase()}"
+                            val chat = updatedChats.firstOrNull { it.id == chatId || (!ownMessage && it.email.equals(item.sender, true)) }
+                                ?: ChatItem(chatId, if (ownMessage) "Mis notas" else (contact?.title ?: item.senderName), item.sender, item.text, SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(item.timestamp))).also { updatedChats.add(0, it) }
+                            val time = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(item.timestamp))
+                            val receivedFiles = item.attachments.map { ChatFile(it.name, it.path, it.mimeType) }
+                            updatedLines[chat.id] = (updatedLines[chat.id] ?: emptyList()) + ChatLine(item.id, item.text, false, time, receivedFiles)
+                            updatedChats.removeAll { it.id == chat.id }; updatedChats.add(0, chat.copy(preview = item.text, time = time))
+                            if (!ownMessage && contact == null) updatedContacts.add(ChatItem("c-${item.sender}", item.senderName, item.sender, item.text, time))
+                            scope.launch { if (mail.sendReceipt(item.sender, "delivered", item.id).isFailure) queueReceipt(item.sender, "delivered", item.id) }
+                            count++
+                        }
                     }
                 }
                 lines = updatedLines; chats = updatedChats; contacts = updatedContacts
@@ -205,6 +255,7 @@ fun InreApp(themeMode: String, onThemeModeChange: (String) -> Unit) {
     }
     fun sendLocal() {
         val target = selectedChat ?: return
+        if (recording) { notice = "Termina la grabación antes de enviar la nota de voz."; return }
         val value = composer.trim()
         val files = selectedAttachments
         if (value.isEmpty() && files.isEmpty()) return
@@ -224,7 +275,10 @@ fun InreApp(themeMode: String, onThemeModeChange: (String) -> Unit) {
         notice = "Enviando mensaje y archivos por correo Nauta…"
         scope.launch {
             val result = mail.send(target.email, profileName, value, lineId, files)
-            result.onSuccess { notice = "Enviado a ${target.email}. La entrega depende del servicio Nauta." }
+            result.onSuccess {
+                val changed = lines.toMutableMap(); changed[target.id] = (changed[target.id] ?: emptyList()).map { if (it.id == lineId) it.copy(status = "sent") else it }; lines = changed; saveAll()
+                notice = "Mensaje enviado al servidor Nauta; espera la confirmación de recepción."
+            }
                 .onFailure {
                     val queue = runCatching { JSONArray(prefs.getString("inre_outbox", "[]") ?: "[]") }.getOrElse { JSONArray() }
                     val filesJson = JSONArray().also { a -> files.forEach { a.put(JSONObject().put("uri", it.uri.toString()).put("name", it.name).put("mime", it.mimeType)) } }
@@ -234,6 +288,19 @@ fun InreApp(themeMode: String, onThemeModeChange: (String) -> Unit) {
                     notice = "Sin conexión con Nauta. El mensaje y sus archivos quedaron pendientes para reintentar."
                 }
             mailBusy = false
+        }
+    }
+    LaunchedEffect(selectedChat?.id, selectedChat?.let { lines[it.id]?.size }, mailValidated) {
+        val target = selectedChat
+        if (target != null && mailValidated) {
+            val sentReads = runCatching { JSONArray(prefs.getString("inre_read_receipts_sent", "[]") ?: "[]") }.getOrElse { JSONArray() }
+            val sentIds = (0 until sentReads.length()).map { sentReads.optString(it) }.toMutableSet()
+            val unread = (lines[target.id] ?: emptyList()).filter { !it.mine && it.id !in sentIds }
+            unread.forEach { line ->
+                if (mail.sendReceipt(target.email, "read", line.id).isFailure) queueReceipt(target.email, "read", line.id)
+                sentIds.add(line.id)
+            }
+            prefs.edit().putString("inre_read_receipts_sent", JSONArray().also { a -> sentIds.forEach { a.put(it) } }.toString()).apply()
         }
     }
     LaunchedEffect(Unit) {
@@ -302,17 +369,36 @@ fun InreApp(themeMode: String, onThemeModeChange: (String) -> Unit) {
                                     Column(Modifier.clip(RoundedCornerShape(18.dp)).background(if (line.mine) Color(0xFF7E202B) else MaterialTheme.colorScheme.surface).padding(horizontal = 14.dp, vertical = 9.dp).widthIn(max = 290.dp)) {
                                         if (line.text.isNotBlank()) Text(line.text, color = if (line.mine) Color.White else MaterialTheme.colorScheme.onSurface)
                                         line.attachments.forEach { file ->
-                                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 5.dp)) {
-                                                Icon(Icons.Default.AttachFile, null, tint = if (line.mine) Color.White else InreRed, modifier = Modifier.size(16.dp))
-                                                Text(file.name, color = if (line.mine) Color.White else MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall, maxLines = 2, modifier = Modifier.clickable {
-                                                    runCatching {
-                                                        val uri = if (file.path.startsWith("uri:")) Uri.parse(file.path.removePrefix("uri:")) else FileProvider.getUriForFile(context, "${context.packageName}.files", File(file.path))
-                                                        context.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, file.mimeType.ifBlank { "*/*" }).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
-                                                    }.onFailure { notice = "No se pudo abrir el archivo: ${it.message ?: "formato no compatible"}" }
-                                                })
+                                            if (file.mimeType.startsWith("audio/", true)) {
+                                                VoiceNoteAttachment(file, line.mine) { notice = it }
+                                            } else {
+                                                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 5.dp)) {
+                                                    val fileIcon = when {
+                                                        file.mimeType.startsWith("image/") -> Icons.Default.Image
+                                                        file.mimeType.startsWith("video/") -> Icons.Default.Videocam
+                                                        else -> Icons.Default.Description
+                                                    }
+                                                    Icon(fileIcon, null, tint = if (line.mine) Color.White else InreRed, modifier = Modifier.size(16.dp))
+                                                    Text(file.name, color = if (line.mine) Color.White else MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall, maxLines = 2, modifier = Modifier.clickable {
+                                                        runCatching {
+                                                            val uri = if (file.path.startsWith("uri:")) Uri.parse(file.path.removePrefix("uri:")) else FileProvider.getUriForFile(context, "${context.packageName}.files", File(file.path))
+                                                            context.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, file.mimeType.ifBlank { "*/*" }).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+                                                        }.onFailure { notice = "No se pudo abrir el archivo: ${it.message ?: "formato no compatible"}" }
+                                                    })
+                                                }
                                             }
                                         }
-                                        Text(line.time + if (line.mine) " · tú" else " · Nauta", style = MaterialTheme.typography.labelSmall, color = if (line.mine) Color.White.copy(alpha = .76f) else MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.align(Alignment.End))
+                                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.align(Alignment.End)) {
+                                            Text(line.time, style = MaterialTheme.typography.labelSmall, color = if (line.mine) Color.White.copy(alpha = .76f) else MaterialTheme.colorScheme.onSurfaceVariant)
+                                            if (line.mine) {
+                                                Spacer(Modifier.width(4.dp))
+                                                when (line.status) {
+                                                    "read" -> Icon(Icons.Default.DoneAll, "Leído", tint = Color(0xFF67C8FF), modifier = Modifier.size(15.dp))
+                                                    "delivered" -> Icon(Icons.Default.Check, "Recibido", tint = Color.White.copy(alpha = .85f), modifier = Modifier.size(14.dp))
+                                                    else -> Icon(Icons.Default.Schedule, if (line.status == "sent") "Enviado; esperando recepción" else "Pendiente", tint = Color.White.copy(alpha = .78f), modifier = Modifier.size(14.dp))
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -326,7 +412,7 @@ fun InreApp(themeMode: String, onThemeModeChange: (String) -> Unit) {
                         }
                     }
                     Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).padding(9.dp), verticalAlignment = Alignment.CenterVertically) {
-                        IconButton(onClick = { attachmentPicker.launch(arrayOf("*/*")) }) { Icon(Icons.Default.AttachFile, "Adjuntar archivo") }
+                        IconButton(onClick = { showAttachSheet = true }) { Icon(Icons.Default.AttachFile, "Adjuntar: imágenes, vídeos, documentos o audio") }
                         BasicTextField(
                             value = composer,
                             onValueChange = { composer = it },
@@ -335,7 +421,38 @@ fun InreApp(themeMode: String, onThemeModeChange: (String) -> Unit) {
                             cursorBrush = androidx.compose.ui.graphics.SolidColor(MaterialTheme.colorScheme.primary),
                             decorationBox = { inner -> if (composer.isEmpty()) Text("Mensaje", color = MaterialTheme.colorScheme.onSurfaceVariant); inner() }
                         )
-                        IconButton(onClick = { sendLocal() }) { Icon(Icons.Default.Send, "Guardar mensaje local", tint = InreRed) }
+                        IconButton(onClick = {
+                            if (recording) {
+                                val stopped = runCatching { recorder?.stop(); recorder?.release() }.isSuccess
+                                recorder = null; recording = false
+                                if (stopped) voiceFile?.takeIf { it.exists() && it.length() > 0L }?.let { f ->
+                                    val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", f)
+                                    selectedAttachments = selectedAttachments + NautaMailTransport.OutgoingAttachment(uri, "Nota de voz ${System.currentTimeMillis()}.m4a", "audio/mp4")
+                                    notice = "Nota de voz añadida al mensaje."
+                                } else { voiceFile?.delete(); notice = "La grabación fue demasiado corta o no pudo finalizarse. Inténtalo otra vez." }
+                            } else {
+                                if (androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                                    startVoiceRecording(context, onStarted = { r, f -> recorder = r; voiceFile = f; recording = true; notice = "Grabando nota de voz… Pulsa el micrófono para terminar." }, onError = { notice = it })
+                                } else permissionLauncher.launch(android.Manifest.permission.RECORD_AUDIO)
+                            }
+                        }) { Icon(if (recording) Icons.Default.Stop else Icons.Default.Mic, if (recording) "Detener grabación" else "Grabar nota de voz", tint = if (recording) InreRed else MaterialTheme.colorScheme.onSurfaceVariant) }
+                        IconButton(onClick = { sendLocal() }) { Icon(Icons.Default.Send, "Enviar mensaje", tint = InreRed) }
+                    }
+                    if (showAttachSheet) {
+                        ModalBottomSheet(onDismissRequest = { showAttachSheet = false }) {
+                            Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 28.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("Adjuntar contenido", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                                Text("Selecciona el tipo de archivo", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    AttachCategory(Icons.Default.Image, "Imágenes", Modifier.weight(1f)) { showAttachSheet = false; imagePicker.launch(arrayOf("image/*")) }
+                                    AttachCategory(Icons.Default.Videocam, "Vídeos", Modifier.weight(1f)) { showAttachSheet = false; videoPicker.launch(arrayOf("video/*")) }
+                                }
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    AttachCategory(Icons.Default.Description, "Documentos", Modifier.weight(1f)) { showAttachSheet = false; documentPicker.launch(arrayOf("application/pdf", "text/*", "application/msword", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "application/vnd.ms-excel", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "application/vnd.ms-powerpoint", "application/vnd.openxmlformats-officedocument.presentationml.presentation")) }
+                                    AttachCategory(Icons.Default.AudioFile, "Audio", Modifier.weight(1f)) { showAttachSheet = false; audioPicker.launch(arrayOf("audio/*")) }
+                                }
+                            }
+                        }
                     }
                 }
             } else {
@@ -879,9 +996,75 @@ private fun IntroArtwork(item: IntroPage, dark: Boolean) {
 @Composable private fun EmptyState(icon: androidx.compose.ui.graphics.vector.ImageVector, title: String, detail: String, action: String, onAction: () -> Unit) { Column(Modifier.fillMaxWidth().padding(top = 70.dp), horizontalAlignment = Alignment.CenterHorizontally) { Box(Modifier.size(76.dp).clip(CircleShape).background(InreRed.copy(alpha = .13f)), contentAlignment = Alignment.Center) { Icon(icon, null, tint = InreRed, modifier = Modifier.size(34.dp)) }; Spacer(Modifier.height(18.dp)); Text(title, fontWeight = FontWeight.Bold, fontSize = 18.sp); Text(detail, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 6.dp, bottom = 18.dp)); Button(onClick = onAction, shape = RoundedCornerShape(14.dp)) { Text(action) } } }
 @Composable private fun Avatar(label: String, size: Int) { val letter = label.trim().firstOrNull()?.uppercase() ?: "I"; Box(Modifier.size(size.dp).clip(CircleShape).background(Brush.linearGradient(listOf(InreRed, Color(0xFF681D2A)))), contentAlignment = Alignment.Center) { Text(letter, color = Color.White, fontSize = (size / 2.3).sp, fontWeight = FontWeight.Bold) } }
 
+@Composable
+private fun VoiceNoteAttachment(file: ChatFile, mine: Boolean, onError: (String) -> Unit) {
+    val context = LocalContext.current
+    var player by remember(file.path) { mutableStateOf<MediaPlayer?>(null) }
+    var playing by remember(file.path) { mutableStateOf(false) }
+    DisposableEffect(file.path) { onDispose { runCatching { player?.release() }; player = null } }
+    Row(
+        modifier = Modifier.padding(top = 6.dp).clip(RoundedCornerShape(14.dp))
+            .background(if (mine) Color.White.copy(alpha = .12f) else MaterialTheme.colorScheme.surfaceVariant)
+            .padding(horizontal = 8.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        IconButton(onClick = {
+            if (playing) {
+                runCatching { player?.pause() }
+                playing = false
+            } else {
+                runCatching {
+                    player?.release()
+                    val uri = if (file.path.startsWith("uri:")) Uri.parse(file.path.removePrefix("uri:"))
+                        else FileProvider.getUriForFile(context, "${context.packageName}.files", File(file.path))
+                    val mp = MediaPlayer()
+                    mp.setDataSource(context, uri)
+                    mp.setOnPreparedListener { it.start(); playing = true }
+                    mp.setOnCompletionListener { playing = false; runCatching { it.release() }; player = null }
+                    mp.setOnErrorListener { mpError, _, _ -> playing = false; runCatching { mpError.release() }; player = null; onError("No se pudo reproducir esta nota de voz."); true }
+                    player = mp
+                    mp.prepareAsync()
+                }.onFailure { onError("No se pudo reproducir la nota de voz: ${it.message ?: "archivo no disponible"}") }
+            }
+        }, modifier = Modifier.size(38.dp)) {
+            Icon(if (playing) Icons.Default.Pause else Icons.Default.PlayArrow, if (playing) "Pausar nota de voz" else "Reproducir nota de voz", tint = if (mine) Color.White else InreRed)
+        }
+        Icon(Icons.Default.GraphicEq, null, tint = if (mine) Color.White.copy(alpha = .9f) else InreRed, modifier = Modifier.padding(horizontal = 4.dp))
+        Text("Nota de voz", color = if (mine) Color.White else MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.labelMedium)
+    }
+}
+
+@Composable
+private fun AttachCategory(icon: androidx.compose.ui.graphics.vector.ImageVector, label: String, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    Surface(modifier = modifier.height(92.dp).clickable(onClick = onClick), shape = RoundedCornerShape(18.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+            Icon(icon, null, tint = InreRed, modifier = Modifier.size(28.dp))
+            Spacer(Modifier.height(7.dp))
+            Text(label, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelLarge)
+        }
+    }
+}
+
+private fun startVoiceRecording(context: Context, onStarted: (MediaRecorder, File) -> Unit, onError: (String) -> Unit) {
+    val folder = File(context.filesDir, "voice_notes").apply { mkdirs() }
+    val file = File(folder, "inre_voice_${System.currentTimeMillis()}.m4a")
+    val media = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) MediaRecorder(context) else MediaRecorder()
+    runCatching {
+        media.setAudioSource(MediaRecorder.AudioSource.MIC)
+        media.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+        media.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+        media.setAudioEncodingBitRate(96000)
+        media.setAudioSamplingRate(44100)
+        media.setOutputFile(file.absolutePath)
+        media.prepare()
+        media.start()
+        onStarted(media, file)
+    }.onFailure { runCatching { media.release() }; file.delete(); onError("No se pudo iniciar la grabación: ${it.message ?: "comprueba el micrófono"}") }
+}
+
 private fun loadChats(p: android.content.SharedPreferences): List<ChatItem> = runCatching { val a = JSONArray(p.getString("chats", "[]")); (0 until a.length()).map { val o = a.getJSONObject(it); ChatItem(o.getString("id"), o.getString("title"), o.optString("email") ?: "", o.optString("preview") ?: "", o.optString("time") ?: "", o.optBoolean("group")) } }.getOrDefault(emptyList())
 private fun loadContacts(p: android.content.SharedPreferences): List<ChatItem> = runCatching { val a = JSONArray(p.getString("contacts", "[]")); (0 until a.length()).map { val o = a.getJSONObject(it); ChatItem(o.getString("id"), o.getString("title"), o.getString("email"), o.optString("preview") ?: "", o.optString("time") ?: "") } }.getOrDefault(emptyList())
-private fun loadLines(p: android.content.SharedPreferences): Map<String, List<ChatLine>> = runCatching { val root = JSONObject(p.getString("lines", "{}")); root.keys().asSequence().associateWith { k -> val a = root.getJSONArray(k); (0 until a.length()).map { i -> val o = a.getJSONObject(i); ChatLine(o.getString("id"), o.getString("text"), o.getBoolean("mine"), o.getString("time"), (o.optJSONArray("attachments") ?: JSONArray()).let { a -> (0 until a.length()).map { j -> a.getJSONObject(j).let { f -> ChatFile(f.optString("name"), f.optString("path"), f.optString("mime")) } } }) } } }.getOrDefault(emptyMap())
+private fun loadLines(p: android.content.SharedPreferences): Map<String, List<ChatLine>> = runCatching { val root = JSONObject(p.getString("lines", "{}")); root.keys().asSequence().associateWith { k -> val a = root.getJSONArray(k); (0 until a.length()).map { i -> val o = a.getJSONObject(i); ChatLine(o.getString("id"), o.getString("text"), o.getBoolean("mine"), o.getString("time"), (o.optJSONArray("attachments") ?: JSONArray()).let { a -> (0 until a.length()).map { j -> a.getJSONObject(j).let { f -> ChatFile(f.optString("name"), f.optString("path"), f.optString("mime")) } } }, o.optString("status", if (o.optBoolean("mine")) "pending" else "received")) } } }.getOrDefault(emptyMap())
 private fun saveChats(p: android.content.SharedPreferences, items: List<ChatItem>) { val a = JSONArray(); items.forEach { a.put(JSONObject().put("id", it.id).put("title", it.title).put("email", it.email).put("preview", it.preview).put("time", it.time).put("group", it.group)) }; p.edit().putString("chats", a.toString()).apply() }
 private fun saveContacts(p: android.content.SharedPreferences, items: List<ChatItem>) { val a = JSONArray(); items.forEach { a.put(JSONObject().put("id", it.id).put("title", it.title).put("email", it.email).put("preview", it.preview).put("time", it.time)) }; p.edit().putString("contacts", a.toString()).apply() }
-private fun saveLines(p: android.content.SharedPreferences, items: Map<String, List<ChatLine>>) { val root = JSONObject(); items.forEach { (k, v) -> val a = JSONArray(); v.forEach { a.put(JSONObject().put("id", it.id).put("text", it.text).put("mine", it.mine).put("time", it.time).put("attachments", JSONArray().also { files -> it.attachments.forEach { f -> files.put(JSONObject().put("name", f.name).put("path", f.path).put("mime", f.mimeType)) } })) }; root.put(k, a) }; p.edit().putString("lines", root.toString()).apply() }
+private fun saveLines(p: android.content.SharedPreferences, items: Map<String, List<ChatLine>>) { val root = JSONObject(); items.forEach { (k, v) -> val a = JSONArray(); v.forEach { a.put(JSONObject().put("id", it.id).put("text", it.text).put("mine", it.mine).put("time", it.time).put("status", it.status).put("attachments", JSONArray().also { files -> it.attachments.forEach { f -> files.put(JSONObject().put("name", f.name).put("path", f.path).put("mime", f.mimeType)) } })) }; root.put(k, a) }; p.edit().putString("lines", root.toString()).apply() }

@@ -111,7 +111,7 @@ class NautaMailTransport(context: Context) {
 
     data class OutgoingAttachment(val uri: Uri, val name: String, val mimeType: String)
     data class SavedAttachment(val name: String, val path: String, val mimeType: String)
-    data class Incoming(val id: String, val sender: String, val senderName: String, val text: String, val timestamp: Long, val attachments: List<SavedAttachment> = emptyList())
+    data class Incoming(val id: String, val sender: String, val senderName: String, val text: String, val timestamp: Long, val attachments: List<SavedAttachment> = emptyList(), val kind: String = "message", val referenceId: String = "")
 
     suspend fun send(
         to: String, senderName: String, text: String,
@@ -175,6 +175,31 @@ class NautaMailTransport(context: Context) {
         }
     }
 
+    /** Sends an INRE delivery/read acknowledgement through Nauta SMTP. */
+    suspend fun sendReceipt(to: String, kind: String, referenceId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            require(kind == "delivered" || kind == "read") { "Tipo de confirmación no válido" }
+            val from = email()
+            val password = secrets.getString("password", "") ?: error("Contraseña Nauta no configurada")
+            require(from.isNotBlank() && password.isNotBlank()) { "Configura tu cuenta Nauta" }
+            require(to.matches(Regex("^[A-Za-z0-9._%+-]+@nauta\\.cu$"))) { "Destinatario Nauta no válido" }
+            val data = JSONObject().put("kind", "status").put("status", kind).put("referenceId", referenceId)
+                .put("sender", from).put("recipient", to.lowercase()).put("timestamp", System.currentTimeMillis())
+            val session = Session.getInstance(smtpProperties())
+            val msg = MimeMessage(session).apply {
+                setFrom(InternetAddress(from))
+                setRecipients(Message.RecipientType.TO, InternetAddress.parse(to, false))
+                subject = "[INRE-STATUS] $kind"
+                setText(data.toString(), "UTF-8", "plain")
+                setHeader("X-INRE-Status", kind)
+                sentDate = java.util.Date()
+            }
+            val transport = session.getTransport("smtp")
+            try { transport.connect(SMTP_HOST, SMTP_PORT, from, password); transport.sendMessage(msg, msg.allRecipients) }
+            finally { if (transport.isConnected) runCatching { transport.close() } }
+        }
+    }
+
     suspend fun receive(): Result<List<Incoming>> = withContext(Dispatchers.IO) {
         runCatching {
             val account = email()
@@ -196,28 +221,31 @@ class NautaMailTransport(context: Context) {
                     val start = (messages.size - MAX_MESSAGES).coerceAtLeast(0)
                     val found = mutableListOf<Incoming>()
                     for (message in messages.drop(start)) {
-                        if (!(message.subject ?: "").startsWith("[INRE]", true)) continue
+                        val subject = message.subject ?: ""
+                        if (!subject.startsWith("[INRE", true)) continue
                         val raw = extractText(message)
                         val jsonText = raw.substringAfter('{', "").let { body -> if (body.isEmpty()) "" else "{" + body.substringBeforeLast('}', body) + "}" }
                         val data = runCatching { JSONObject(jsonText) }.getOrNull() ?: continue
                         val recipient = data.optString("recipient").trim()
-                        val body = data.optString("text")
-                        val hasAttachments = (data.optJSONArray("attachments")?.length() ?: 0) > 0
-                        if (recipient.equals(account, true) && (body.isNotBlank() || hasAttachments)) {
-                            val sender = data.optString("sender").ifBlank {
-                                (message.from?.firstOrNull() as? InternetAddress)?.address.orEmpty()
+                        if (!recipient.equals(account, true)) continue
+                        val sender = data.optString("sender").ifBlank { (message.from?.firstOrNull() as? InternetAddress)?.address.orEmpty() }
+                        val timestamp = data.optLong("timestamp", message.sentDate?.time ?: System.currentTimeMillis())
+                        if (subject.startsWith("[INRE-STATUS]", true) || data.optString("kind") == "status") {
+                            val status = data.optString("status")
+                            val ref = data.optString("referenceId")
+                            if (status in setOf("delivered", "read") && ref.isNotBlank()) {
+                                found += Incoming(ref, sender, sender.substringBefore('@'), "", timestamp, emptyList(), "status", status)
                             }
-                            val savedAttachments = saveIncomingAttachments(message)
-                            found += Incoming(
-                                data.optString("id").ifBlank { "${message.messageNumber}" },
-                                sender,
-                                data.optString("senderName").ifBlank { sender.substringBefore('@') },
-                                body,
-                                data.optLong("timestamp", message.sentDate?.time ?: System.currentTimeMillis()),
-                                savedAttachments
-                            )
-                            message.setFlag(Flags.Flag.SEEN, true)
+                        } else {
+                            val body = data.optString("text")
+                            val hasAttachments = (data.optJSONArray("attachments")?.length() ?: 0) > 0
+                            if (body.isNotBlank() || hasAttachments) {
+                                val savedAttachments = saveIncomingAttachments(message)
+                                found += Incoming(data.optString("id").ifBlank { "${message.messageNumber}" }, sender,
+                                    data.optString("senderName").ifBlank { sender.substringBefore('@') }, body, timestamp, savedAttachments)
+                            }
                         }
+                        message.setFlag(Flags.Flag.SEEN, true)
                     }
                     found
                 } finally {

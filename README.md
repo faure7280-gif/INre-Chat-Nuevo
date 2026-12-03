@@ -1,8 +1,13 @@
-# INRE Chat 0.4.7 — Nauta, chat personal y archivos adjuntos
+# INRE Chat 0.4.8 — Nauta, adjuntos, notas de voz y confirmaciones
 
 Proyecto Android nativo en Kotlin + Jetpack Compose. Conserva la interfaz roja/negra, la presentación inicial y la barra inferior flotante de la versión 0.3.3.
 
 ## Qué incorpora esta versión
+
+- Selector de adjuntos por categorías: imágenes, vídeos, documentos y audio.
+- Grabación de notas de voz AAC/M4A desde el micrófono y reproducción dentro de INRE.
+- Reloj para mensajes pendientes, una marca al recibir confirmación desde INRE del destinatario y dos marcas azules al abrir el chat.
+- Reintentos de confirmaciones de entrega/lectura cuando la conexión Nauta no está disponible.
 
 - Apartado «Cuenta de correo» en Ajustes para configurar o cambiar el correo `@nauta.cu` y su contraseña.
 - Almacenamiento cifrado local de la contraseña mediante Android Keystore / EncryptedSharedPreferences.
@@ -30,7 +35,7 @@ Ambas personas deben tener una cuenta Nauta activa y acceso al correo. Los mensa
 
 ## Limitaciones reales de esta primera integración
 
-- Esta versión activa chats individuales y envío/recepción de adjuntos MIME. Los grupos, llamadas, confirmaciones de lectura y cifrado de extremo a extremo todavía no están implementados.
+- Esta versión activa chats individuales, adjuntos MIME, notas de voz y confirmaciones INRE de recepción/lectura. Los grupos, llamadas y cifrado de extremo a extremo todavía no están implementados.
 - No hay directorio central de usuarios: añadir un correo no verifica que la otra persona tenga INRE instalado.
 - No es mensajería instantánea de baja latencia: correo Nauta es el transporte y puede tardar en entregar.
 - No se debe presentar como cifrado de extremo a extremo. El correo puede quedar almacenado en los servidores y buzones Nauta.
@@ -74,3 +79,12 @@ Este entorno no dispone de Gradle, del wrapper JAR ni de acceso DNS a los servid
 
 ## Verificación de 0.4.7
 La edición del código y la comprobación de estructura del ZIP no equivalen a una compilación Android. Este entorno no tiene Gradle ni el wrapper JAR; por tanto, el workflow de GitHub Actions debe confirmar primero que el proyecto compila. Después hay que probar el envío de texto y adjuntos entre dos cuentas Nauta reales y el envío a la propia cuenta.
+
+
+## 0.4.8 – adjuntos, notas de voz y confirmaciones
+
+- El botón de adjuntar abre categorías separadas para imágenes, vídeos, documentos y audio.
+- Las notas de voz se graban en AAC/M4A desde el micrófono, se adjuntan al correo INRE y se pueden reproducir dentro de la conversación.
+- El estado de mensaje usa reloj mientras espera confirmación, una marca cuando la app del destinatario confirma la recepción y dos marcas azules cuando el destinatario abre esa conversación en INRE.
+- Las confirmaciones se transportan como mensajes de control INRE por Nauta SMTP/IMAP y se reintentan si la conexión falla. Para que las marcas de recibido/leído funcionen, ambos extremos deben utilizar INRE y tener sincronización Nauta activa. Leer el correo desde una aplicación externa no genera la confirmación de lectura de INRE.
+- Las marcas no equivalen a confirmaciones de entrega del operador ni garantizan lectura cuando el destinatario no utiliza INRE.
