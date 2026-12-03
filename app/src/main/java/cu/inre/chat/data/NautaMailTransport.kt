@@ -38,6 +38,74 @@ class NautaMailTransport(context: Context) {
     fun hasCredentials(): Boolean = email().isNotBlank() && !secrets.getString("password", "").isNullOrBlank()
     fun clearCredentials() { secrets.edit().clear().apply() }
 
+    /** Authenticates against both Nauta services without sending a message. */
+    suspend fun validateCredentials(account: String, password: String): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val clean = account.trim().lowercase()
+            require(clean.matches(Regex("^[a-z0-9._%+-]+@nauta\\.cu$"))) { "Introduce una dirección válida @nauta.cu." }
+            require(password.isNotBlank()) { "Introduce la contraseña de Nauta." }
+
+            var imapError: Exception? = null
+            var imapConnected = false
+            for ((protocol, port) in listOf("imaps" to 993, "imap" to 143)) {
+                val props = Properties().apply {
+                    put("mail.imaps.ssl.enable", "true")
+                    put("mail.imaps.ssl.checkserveridentity", "true")
+                    put("mail.imaps.connectiontimeout", "15000")
+                    put("mail.imaps.timeout", "15000")
+                    put("mail.imap.starttls.enable", "true")
+                    put("mail.imap.starttls.required", "false")
+                    put("mail.imap.connectiontimeout", "15000")
+                    put("mail.imap.timeout", "15000")
+                }
+                val store = Session.getInstance(props).getStore(protocol)
+                try {
+                    store.connect("imap.nauta.cu", port, clean, password)
+                    imapConnected = true
+                    store.close()
+                    break
+                } catch (e: Exception) {
+                    imapError = e
+                    runCatching { store.close() }
+                }
+            }
+            check(imapConnected) { "No se pudo autenticar en IMAP: ${imapError?.message ?: "servidor no disponible"}" }
+
+            var smtpError: Exception? = null
+            var smtpConnected = false
+            for ((port, requiredTls) in listOf(587 to true, 25 to false)) {
+                val props = Properties().apply {
+                    put("mail.smtp.host", "smtp.nauta.cu")
+                    put("mail.smtp.port", port.toString())
+                    put("mail.smtp.auth", "true")
+                    put("mail.smtp.connectiontimeout", "15000")
+                    put("mail.smtp.timeout", "15000")
+                    put("mail.smtp.writetimeout", "15000")
+                    put("mail.smtp.starttls.enable", "true")
+                    put("mail.smtp.starttls.required", requiredTls.toString())
+                    put("mail.smtp.ssl.checkserveridentity", "true")
+                }
+                val transport = Session.getInstance(props).getTransport("smtp")
+                try {
+                    transport.connect("smtp.nauta.cu", port, clean, password)
+                    smtpConnected = true
+                    transport.close()
+                    break
+                } catch (e: Exception) {
+                    smtpError = e
+                    runCatching { transport.close() }
+                }
+            }
+            check(smtpConnected) { "IMAP respondió correctamente, pero SMTP no aceptó la cuenta: ${smtpError?.message ?: "servidor no disponible"}" }
+            "Cuenta validada correctamente: IMAP y SMTP aceptaron las credenciales."
+        }
+    }
+
+    suspend fun validateSavedCredentials(): Result<String> {
+        val password = secrets.getString("password", "") ?: ""
+        return validateCredentials(email(), password)
+    }
+
     data class Incoming(val id: String, val sender: String, val senderName: String, val text: String, val timestamp: Long)
 
     suspend fun send(to: String, senderName: String, text: String, messageId: String = UUID.randomUUID().toString()): Result<Unit> = withContext(Dispatchers.IO) {
@@ -49,21 +117,41 @@ class NautaMailTransport(context: Context) {
             val payload = JSONObject().put("id", messageId)
                 .put("sender", from).put("senderName", senderName).put("recipient", to)
                 .put("text", text).put("timestamp", System.currentTimeMillis()).toString()
-            val props = Properties().apply {
-                put("mail.smtp.host", "smtp.nauta.cu"); put("mail.smtp.port", "25")
-                put("mail.smtp.auth", "true"); put("mail.smtp.connectiontimeout", "20000")
-                put("mail.smtp.timeout", "20000"); put("mail.smtp.writetimeout", "20000")
-                put("mail.smtp.starttls.enable", "true"); put("mail.smtp.starttls.required", "false")
-                put("mail.smtp.ssl.checkserveridentity", "true")
+            var lastError: Exception? = null
+            var deliveredToSmtp = false
+            for ((port, requiredTls) in listOf(587 to true, 25 to false)) {
+                val props = Properties().apply {
+                    put("mail.smtp.host", "smtp.nauta.cu")
+                    put("mail.smtp.port", port.toString())
+                    put("mail.smtp.auth", "true")
+                    put("mail.smtp.connectiontimeout", "20000")
+                    put("mail.smtp.timeout", "20000")
+                    put("mail.smtp.writetimeout", "20000")
+                    put("mail.smtp.starttls.enable", "true")
+                    put("mail.smtp.starttls.required", requiredTls.toString())
+                    put("mail.smtp.ssl.checkserveridentity", "true")
+                }
+                val session = Session.getInstance(props)
+                val message = MimeMessage(session).apply {
+                    setFrom(InternetAddress(from, senderName, "UTF-8"))
+                    setRecipients(Message.RecipientType.TO, InternetAddress.parse(to))
+                    subject = "[INRE] Mensaje de $senderName"
+                    setText(payload, "UTF-8", "plain")
+                    setHeader("X-INRE-Message", "1")
+                }
+                val transport = session.getTransport("smtp")
+                try {
+                    transport.connect("smtp.nauta.cu", port, from, password)
+                    transport.sendMessage(message, message.allRecipients)
+                    deliveredToSmtp = true
+                    transport.close()
+                    break
+                } catch (e: Exception) {
+                    lastError = e
+                    runCatching { transport.close() }
+                }
             }
-            val session = Session.getInstance(props)
-            val message = MimeMessage(session).apply {
-                setFrom(InternetAddress(from, senderName, "UTF-8")); setRecipients(Message.RecipientType.TO, InternetAddress.parse(to))
-                subject = "[INRE] Mensaje de $senderName"
-                setText(payload, "UTF-8", "plain")
-                setHeader("X-INRE-Message", "1")
-            }
-            Transport.send(message, from, password)
+            check(deliveredToSmtp) { "No se pudo autenticar o enviar por SMTP: ${lastError?.message ?: "servidor no disponible"}" }
         }
     }
 

@@ -10,8 +10,8 @@ android {
         applicationId = "cu.inre.chat"
         minSdk = 23
         targetSdk = 35
-        versionCode = 8
-        versionName = "0.4.3"
+        versionCode = 10
+        versionName = "0.4.5"
     }
     buildFeatures { compose = true }
     packaging {
