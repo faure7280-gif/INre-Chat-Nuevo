@@ -103,6 +103,7 @@ fun InreApp(themeMode: String, onThemeModeChange: (String) -> Unit) {
     DisposableEffect(recording, recorder) {
         onDispose { if (recording) runCatching { recorder?.stop(); recorder?.release() } }
     }
+    var notice by remember { mutableStateOf("") }
     val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) startVoiceRecording(context, onStarted = { r, f -> recorder = r; voiceFile = f; recording = true }, onError = { notice = it })
         else notice = "INRE necesita permiso de micrófono para grabar notas de voz."
@@ -124,7 +125,6 @@ fun InreApp(themeMode: String, onThemeModeChange: (String) -> Unit) {
     var showCreateGroup by remember { mutableStateOf(false) }
     var dialogName by remember { mutableStateOf("") }
     var dialogEmail by remember { mutableStateOf("") }
-    var notice by remember { mutableStateOf("") }
     val introPages = remember {
         listOf(
             IntroPage("Conversaciones", "Conecta con otras personas en conversaciones individuales y grupales.", Icons.Default.ChatBubbleOutline),
