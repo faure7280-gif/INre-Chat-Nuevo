@@ -1,4 +1,4 @@
-# INRE Chat 0.4.0 — transporte por correo Nauta
+# INRE Chat 0.4.1 — transporte por correo Nauta
 
 Proyecto Android nativo en Kotlin + Jetpack Compose. Conserva la interfaz roja/negra, la presentación inicial y la barra inferior flotante de la versión 0.3.3.
 

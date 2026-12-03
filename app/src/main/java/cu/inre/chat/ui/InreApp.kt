@@ -262,6 +262,7 @@ fun InreApp(themeMode: String, onThemeModeChange: (String) -> Unit) {
                             MainTab.Settings -> SettingsPage(profileName, profileEmail, themeMode, onThemeModeChange, mailConfigured,
                             { showMailSetup = true },
                             { if (mailConfigured) syncNauta() else showMailSetup = true },
+                            { notice = if (mailConfigured) "Cuenta Nauta configurada: ${mail.email()}. La recepción se comprueba al abrir la app y en segundo plano." else "No hay una cuenta Nauta conectada. Configúrala para enviar y recibir mensajes." },
                             { introPage = -1 },
                             { prefs.edit().clear().apply(); mail.clearCredentials(); cu.inre.chat.data.cancelNautaSync(context); mailConfigured = false; chats = emptyList(); contacts = emptyList(); lines = emptyMap(); profileName = ""; profileEmail = ""; onboardingDone = false; introPage = -1 })
                         }
