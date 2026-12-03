@@ -10,8 +10,8 @@ android {
         applicationId = "cu.inre.chat"
         minSdk = 23
         targetSdk = 35
-        versionCode = 7
-        versionName = "0.4.1"
+        versionCode = 8
+        versionName = "0.4.3"
     }
     buildFeatures { compose = true }
     packaging {
@@ -19,6 +19,7 @@ android {
             // android-mail y android-activation incluyen el mismo aviso.
             // Se empaqueta una sola copia para evitar el conflicto META-INF.
             excludes += "/META-INF/NOTICE.md"
+            excludes += "/META-INF/LICENSE.md"
         }
     }
     compileOptions {
