@@ -72,6 +72,7 @@ class MailSyncWorker(context: Context, params: WorkerParameters) : CoroutineWork
                 for (i in 0 until arr.length()) known += arr.optJSONObject(i)?.optString("id").orEmpty()
             }
             var added = 0
+            val notifications = mutableListOf<Triple<String, String, Incoming>>()
             if (sentIds.isNotEmpty()) {
                 val keys = root.keys()
                 while (keys.hasNext()) {
@@ -117,16 +118,18 @@ class MailSyncWorker(context: Context, params: WorkerParameters) : CoroutineWork
                 if (!chatFound) chats.put(JSONObject().put("id", chatId).put("title", if (ownMessage) "Mis notas" else item.senderName).put("email", item.sender).put("preview", item.text).put("time", time).put("group", false))
                 val arr = root.optJSONArray(chatId) ?: JSONArray().also { root.put(chatId, it) }
                 val attachmentJson = JSONArray().also { a -> item.attachments.forEach { f -> a.put(JSONObject().put("name", f.name).put("path", f.path).put("mime", f.mimeType)) } }
-                arr.put(JSONObject().put("id", item.id).put("text", item.text).put("mine", false).put("time", time).put("status", "received").put("attachments", attachmentJson))
+                arr.put(JSONObject().put("id", item.id).put("text", item.text).put("mine", false).put("time", time).put("status", "received").put("supportsReceipts", item.kind == "message").put("attachments", attachmentJson))
                 for (i in 0 until chats.length()) {
                     val c = chats.optJSONObject(i) ?: continue
                     if (c.optString("id") == chatId) { c.put("preview", item.text).put("time", time); chats.put(i, c); break }
                 }
                 if (!ownMessage) {
+                    val muted = (0 until chats.length()).mapNotNull { chats.optJSONObject(it) }.firstOrNull { it.optString("id") == chatId }?.optBoolean("muted", false) == true
+                    if (!muted) notifications.add(Triple(chatId, item.senderName, item))
                     var contactFound = false
                     for (i in 0 until contacts.length()) if (contacts.optJSONObject(i)?.optString("email")?.equals(item.sender, true) == true) contactFound = true
                     if (!contactFound) contacts.put(JSONObject().put("id", "c-${item.sender}").put("title", item.senderName).put("email", item.sender).put("preview", item.text).put("time", time))
-                    if (transport.sendReceipt(item.sender, "delivered", item.id).isFailure) {
+                    if (item.kind == "message" && item.sender.endsWith("@nauta.cu", true) && transport.sendReceipt(item.sender, "delivered", item.id).isFailure) {
                         val queued = JSONArray(prefs.getString("inre_receipts", "[]") ?: "[]")
                         queued.put(JSONObject().put("to", item.sender).put("kind", "delivered").put("id", item.id))
                         prefs.edit().putString("inre_receipts", queued.toString()).apply()
@@ -135,6 +138,9 @@ class MailSyncWorker(context: Context, params: WorkerParameters) : CoroutineWork
                 known += item.id; added++
             }
             if (added > 0) prefs.edit().putString("lines", root.toString()).putString("chats", chats.toString()).putString("contacts", contacts.toString()).apply()
+            notifications.forEach { (chatId, senderName, item) ->
+                InreNotifications.showIncoming(applicationContext, item.id, chatId, senderName, item.sender, item.text.ifBlank { if (item.attachments.isNotEmpty()) "📎 ${item.attachments.size} archivo(s) adjunto(s)" else "Nuevo mensaje" })
+            }
             if (sendFailed) androidx.work.ListenableWorker.Result.retry() else androidx.work.ListenableWorker.Result.success()
         } catch (_: Exception) { androidx.work.ListenableWorker.Result.retry() }
     }

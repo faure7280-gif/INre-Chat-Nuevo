@@ -111,3 +111,27 @@ Se revisó estáticamente el código de colores de la pantalla inicial, el regis
 
 ## Verificación de 0.4.11
 El ZIP se somete a comprobación de integridad y se revisan estáticamente las rutas y llamadas añadidas. Esta sesión no dispone de Gradle/Android SDK para ejecutar `assembleDebug`; la compilación debe confirmarse en GitHub Actions y las vistas previas, permisos y descargas deben probarse en un teléfono real.
+
+## Correo externo (0.4.12)
+
+La cuenta principal conectada a INRE sigue siendo una cuenta Nauta. Desde ella se pueden enviar correos y adjuntos a direcciones externas (por ejemplo Gmail, Outlook o Yahoo), siempre que el servidor SMTP de Nauta permita el envío al dominio destinatario. Los correos normales que lleguen al buzón Nauta desde otras direcciones se convierten en mensajes dentro de una conversación identificada por el remitente. Las respuestas enviadas desde Gmail/Outlook/Yahoo aparecerán en ese mismo chat al sincronizar el buzón.
+
+Los correos normales no reciben confirmaciones de lectura propias de INRE. Las confirmaciones internas se reservan para mensajes INRE reconocibles. La entrega final a dominios externos depende de las políticas SMTP del proveedor y debe probarse con cuentas reales.
+
+
+## Versión 0.4.14 — Notificaciones Android
+- Añade canal de notificaciones de mensajes de alta prioridad.
+- Muestra icono de INRE, nombre del remitente, dirección y vista previa del mensaje.
+- Solicita permiso POST_NOTIFICATIONS en Android 13 o posterior y permite activarlo desde Ajustes.
+- Al tocar una notificación, abre la conversación correspondiente cuando esté disponible.
+- Notifica nuevos mensajes tanto durante la sincronización en primer plano como en la tarea periódica de segundo plano.
+
+## Versión 0.4.15 — bienvenida y contraste de campos
+- Se eliminó la pantalla de bienvenida que aparecía antes de la introducción numerada. El recorrido comienza directamente en `1 / 4` y conserva las cuatro páginas de presentación.
+- En la primera página `1 / 4` ya no aparece una flecha para regresar a la pantalla eliminada.
+- Se fijó explícitamente el color de escritura, cursor, etiquetas y fondos de los campos de nombre y correo del perfil según la luminosidad del tema activo.
+- Se aplicó el mismo contraste a los campos de cuenta de correo y al diálogo para añadir contactos o grupos.
+- Se actualizó el artefacto de GitHub Actions a `INRE-Chat-0.4.15-debug`.
+
+## Verificación de 0.4.15
+Se verificaron estáticamente las rutas de navegación y las definiciones de color de los campos. La compilación y la comprobación visual en los temas claro y oscuro deben confirmarse en GitHub Actions y en un dispositivo Android.

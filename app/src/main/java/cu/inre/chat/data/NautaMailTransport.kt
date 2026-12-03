@@ -122,30 +122,25 @@ class NautaMailTransport(context: Context) {
             val from = email()
             val password = secrets.getString("password", "") ?: error("Configura tu contraseña Nauta en Ajustes")
             require(from.isNotBlank() && password.isNotBlank()) { "Configura tu cuenta Nauta en Ajustes" }
-            require(to.trim().matches(Regex("^[A-Za-z0-9._%+-]+@nauta\\.cu$"))) { "El destinatario debe tener correo @nauta.cu" }
+            val recipient = to.trim()
+            require(recipient.matches(Regex("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$"))) { "Introduce una dirección de correo válida." }
+            InternetAddress(recipient).validate()
             require(text.isNotBlank() || attachments.isNotEmpty()) { "Escribe un mensaje o selecciona un archivo" }
 
-            val payload = JSONObject()
-                .put("id", messageId)
-                .put("sender", from)
-                .put("senderName", senderName)
-                .put("recipient", to.trim().lowercase())
-                .put("text", text)
-                .put("attachments", org.json.JSONArray().also { a -> attachments.forEach { a.put(it.name) } })
-                .put("timestamp", System.currentTimeMillis())
-                .toString()
-
+            val timestamp = System.currentTimeMillis()
+            val readableBody = text.ifBlank { "Te ha enviado ${attachments.size} archivo(s) mediante INRE." }
             val session = Session.getInstance(smtpProperties())
             val temporaryFiles = mutableListOf<File>()
             val message = MimeMessage(session).apply {
                 setFrom(InternetAddress(from, senderName.take(80), "UTF-8"))
-                setRecipients(Message.RecipientType.TO, InternetAddress.parse(to.trim(), false))
-                subject = "[INRE] Mensaje de ${senderName.take(80)}"
+                setRecipients(Message.RecipientType.TO, InternetAddress.parse(recipient, false))
+                setReplyTo(arrayOf(InternetAddress(from)))
+                subject = "INRE · ${senderName.take(80).ifBlank { from }}"
                 if (attachments.isEmpty()) {
-                    setText(payload, "UTF-8", "plain")
+                    setText(readableBody, "UTF-8", "plain")
                 } else {
                     val multipart = MimeMultipart()
-                    val textPart = MimeBodyPart().apply { setText(payload, "UTF-8", "plain") }
+                    val textPart = MimeBodyPart().apply { setText(readableBody, "UTF-8", "plain") }
                     multipart.addBodyPart(textPart)
                     attachments.forEach { item ->
                         val safeName = item.name.replace(Regex("[\\/\\r\\n]"), "_").take(120).ifBlank { "archivo" }
@@ -153,21 +148,29 @@ class NautaMailTransport(context: Context) {
                         app.contentResolver.openInputStream(item.uri)?.use { input -> temp.outputStream().use { output -> input.copyTo(output) } }
                             ?: error("No se pudo leer el archivo ${item.name}")
                         temporaryFiles.add(temp)
-                        val part = MimeBodyPart().apply { attachFile(temp); fileName = safeName; setHeader("Content-Type", "${item.mimeType}; name=\"$safeName\"") }
+                        val part = MimeBodyPart().apply {
+                            attachFile(temp)
+                            fileName = safeName
+                            setHeader("Content-Type", "${item.mimeType}; name=\"$safeName\"")
+                        }
                         multipart.addBodyPart(part)
                     }
                     setContent(multipart)
                 }
+                // These headers let another INRE installation identify the message. Ordinary
+                // mail clients still receive a normal, readable email body.
                 setHeader("X-INRE-Message", "1")
                 setHeader("X-INRE-Message-ID", messageId)
-                sentDate = java.util.Date()
+                setHeader("X-INRE-Sender-Name", senderName.take(80))
+                setHeader("X-INRE-Timestamp", timestamp.toString())
+                sentDate = java.util.Date(timestamp)
             }
             val transport = session.getTransport("smtp")
             try {
                 transport.connect(SMTP_HOST, SMTP_PORT, from, password)
                 transport.sendMessage(message, message.allRecipients)
             } catch (e: Exception) {
-                throw IllegalStateException("No se pudo enviar por SMTP: ${describeFailure(e)}", e)
+                throw IllegalStateException("No se pudo enviar por SMTP a $recipient: ${describeFailure(e)}. Comprueba que Nauta permita enviar a dominios externos.", e)
             } finally {
                 if (transport.isConnected) runCatching { transport.close() }
                 temporaryFiles.forEach { runCatching { it.delete() } }
@@ -221,28 +224,55 @@ class NautaMailTransport(context: Context) {
                     val start = (messages.size - MAX_MESSAGES).coerceAtLeast(0)
                     val found = mutableListOf<Incoming>()
                     for (message in messages.drop(start)) {
-                        val subject = message.subject ?: ""
-                        if (!subject.startsWith("[INRE", true)) continue
-                        val raw = extractText(message)
-                        val jsonText = raw.substringAfter('{', "").let { body -> if (body.isEmpty()) "" else "{" + body.substringBeforeLast('}', body) + "}" }
-                        val data = runCatching { JSONObject(jsonText) }.getOrNull() ?: continue
-                        val recipient = data.optString("recipient").trim()
-                        if (!recipient.equals(account, true)) continue
-                        val sender = data.optString("sender").ifBlank { (message.from?.firstOrNull() as? InternetAddress)?.address.orEmpty() }
-                        val timestamp = data.optLong("timestamp", message.sentDate?.time ?: System.currentTimeMillis())
-                        if (subject.startsWith("[INRE-STATUS]", true) || data.optString("kind") == "status") {
-                            val status = data.optString("status")
-                            val ref = data.optString("referenceId")
+                        if (message.isSet(Flags.Flag.SEEN)) continue
+                        val fromAddress = (message.from?.firstOrNull() as? InternetAddress)?.address?.trim().orEmpty()
+                        if (fromAddress.isBlank()) { message.setFlag(Flags.Flag.SEEN, true); continue }
+                        val sender = fromAddress.lowercase()
+                        val subject = message.subject.orEmpty()
+                        val rawBody = extractText(message).trim()
+                        val messageIdHeader = message.getHeader("X-INRE-Message-ID")?.firstOrNull().orEmpty()
+                        val isInre = message.getHeader("X-INRE-Message")?.firstOrNull() == "1"
+                        val legacyJson = if (rawBody.startsWith("{")) runCatching { JSONObject(rawBody) }.getOrNull() else null
+                        val legacyInre = legacyJson?.has("sender") == true && legacyJson.has("recipient") && legacyJson.has("id")
+                        val data = legacyJson
+                        val recipient = data?.optString("recipient").orEmpty()
+                        val timestamp = data?.optLong("timestamp")?.takeIf { it > 0L }
+                            ?: message.getHeader("X-INRE-Timestamp")?.firstOrNull()?.toLongOrNull()
+                            ?: message.sentDate?.time ?: System.currentTimeMillis()
+
+                        if (subject.startsWith("[INRE-STATUS]", true) || data?.optString("kind") == "status") {
+                            val status = data?.optString("status") ?: subject.substringAfterLast(' ').lowercase()
+                            val ref = data?.optString("referenceId").orEmpty()
                             if (status in setOf("delivered", "read") && ref.isNotBlank()) {
                                 found += Incoming(ref, sender, sender.substringBefore('@'), "", timestamp, emptyList(), "status", status)
                             }
+                        } else if ((isInre || legacyInre) && (recipient.isBlank() || recipient.equals(account, true))) {
+                            val body = data?.optString("text") ?: rawBody
+                            val stableId = data?.optString("id")?.takeIf { it.isNotBlank() } ?: messageIdHeader.ifBlank { message.getHeader("Message-ID")?.firstOrNull() ?: "inre-${message.messageNumber}" }
+                            val senderName = data?.optString("senderName")?.takeIf { it.isNotBlank() }
+                                ?: message.getHeader("X-INRE-Sender-Name")?.firstOrNull()?.takeIf { it.isNotBlank() }
+                                ?: (message.from?.firstOrNull() as? InternetAddress)?.personal?.takeIf { it.isNotBlank() }
+                                ?: sender.substringBefore('@')
+                            val savedAttachments = saveIncomingAttachments(message)
+                            if (body.isNotBlank() || savedAttachments.isNotEmpty()) {
+                                found += Incoming(stableId, data?.optString("sender")?.ifBlank { sender } ?: sender, senderName, body, timestamp, savedAttachments, "message")
+                            }
                         } else {
-                            val body = data.optString("text")
-                            val hasAttachments = (data.optJSONArray("attachments")?.length() ?: 0) > 0
-                            if (body.isNotBlank() || hasAttachments) {
-                                val savedAttachments = saveIncomingAttachments(message)
-                                found += Incoming(data.optString("id").ifBlank { "${message.messageNumber}" }, sender,
-                                    data.optString("senderName").ifBlank { sender.substringBefore('@') }, body, timestamp, savedAttachments)
+                            // Normal email from Gmail, Outlook, Yahoo, etc. is also surfaced
+                            // as a conversation message instead of being silently ignored.
+                            val savedAttachments = saveIncomingAttachments(message)
+                            val senderName = (message.from?.firstOrNull() as? InternetAddress)?.personal?.takeIf { it.isNotBlank() }
+                                ?: sender.substringBefore('@')
+                            val visibleBody = when {
+                                rawBody.isBlank() && savedAttachments.isNotEmpty() -> "Archivo(s) adjunto(s)"
+                                subject.isBlank() -> rawBody
+                                rawBody.isBlank() -> subject
+                                else -> "$subject\n\n$rawBody"
+                            }.take(20000)
+                            if (visibleBody.isNotBlank() || savedAttachments.isNotEmpty()) {
+                                val stableId = message.getHeader("Message-ID")?.firstOrNull()?.takeIf { it.isNotBlank() }
+                                    ?: "email-${sender.hashCode()}-${timestamp}-${message.messageNumber}"
+                                found += Incoming(stableId, sender, senderName, visibleBody, timestamp, savedAttachments, "external")
                             }
                         }
                         message.setFlag(Flags.Flag.SEEN, true)
@@ -258,41 +288,58 @@ class NautaMailTransport(context: Context) {
     }
 
     private fun saveIncomingAttachments(message: Message): List<SavedAttachment> {
-        val multipart = message.content as? Multipart ?: return emptyList()
         val folder = File(app.filesDir, "received_attachments").apply { mkdirs() }
         val saved = mutableListOf<SavedAttachment>()
-        for (i in 0 until multipart.count) {
-            val part = multipart.getBodyPart(i)
-            val originalName = part.fileName ?: continue
-            if (part.isMimeType("text/plain")) continue
-            val safeName = originalName.replace(Regex("[\\/\\r\\n]"), "_").take(120).ifBlank { "archivo" }
+        fun walk(part: javax.mail.Part) {
+            val content = runCatching { part.content }.getOrNull()
+            if (content is Multipart) {
+                for (index in 0 until content.count) walk(content.getBodyPart(index))
+                return
+            }
+            val originalName = runCatching { part.fileName }.getOrNull()
+            val isAttachment = !originalName.isNullOrBlank() || part.disposition.equals(javax.mail.Part.ATTACHMENT, true)
+            if (!isAttachment || part.isMimeType("text/plain") || part.isMimeType("text/html")) return
+            val safeName = originalName.orEmpty().replace(Regex("[\\/\\r\\n]"), "_").take(120).ifBlank { "archivo" }
             val file = File(folder, "${UUID.randomUUID()}_$safeName")
-            runCatching { part.inputStream.use { input -> file.outputStream().use { output -> input.copyTo(output) } } }
-                .onSuccess { saved.add(SavedAttachment(safeName, file.absolutePath, part.contentType.substringBefore(';'))) }
-                .onFailure { file.delete() }
+            runCatching {
+                part.inputStream.use { input -> file.outputStream().use { output -> input.copyTo(output) } }
+                saved.add(SavedAttachment(safeName, file.absolutePath, part.contentType.substringBefore(';')))
+            }.onFailure { file.delete() }
         }
+        walk(message)
         return saved
     }
 
     private fun extractText(message: Message): String {
-        val content = message.content
-        if (content is String) return content
-        if (content is Multipart) {
-            for (i in 0 until content.count) {
-                val part = content.getBodyPart(i)
-                if (part.isMimeType("text/plain")) {
-                    val partContent = part.content
-                    if (partContent is String) return partContent
-                    if (partContent is Multipart) {
-                        for (j in 0 until partContent.count) {
-                            val nested = partContent.getBodyPart(j)
-                            if (nested.isMimeType("text/plain")) return nested.content?.toString().orEmpty()
-                        }
-                    }
+        fun htmlToText(html: String): String = html
+            .replace(Regex("(?i)<br\\s*/?>|</p>|</div>|</li>"), "\\n")
+            .replace(Regex("<[^>]+>"), " ")
+            .replace("&nbsp;", " ").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"")
+            .replace(Regex("[\\t ]+"), " ").replace(Regex("\\n{3,}"), "\\n\\n").trim()
+        fun walk(part: javax.mail.Part): String {
+            val content = runCatching { part.content }.getOrNull() ?: return ""
+            if (content is Multipart) {
+                var html = ""
+                for (index in 0 until content.count) {
+                    val child = content.getBodyPart(index)
+                    if (runCatching { child.disposition }.getOrNull().equals(javax.mail.Part.ATTACHMENT, true) || !runCatching { child.fileName }.getOrNull().isNullOrBlank()) continue
+                    val value = walk(child)
+                    if (value.isNotBlank() && child.isMimeType("text/plain")) return value
+                    if (html.isBlank() && value.isNotBlank()) html = value
                 }
+                return html
             }
+            if (part.isMimeType("text/plain") || part.isMimeType("text/html")) {
+                val value = when (content) {
+                    is String -> content
+                    is java.io.InputStream -> content.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                    else -> content.toString()
+                }
+                return if (part.isMimeType("text/html")) htmlToText(value) else value
+            }
+            return ""
         }
-        return ""
+        return walk(message)
     }
 
     private fun describeFailure(error: Throwable): String {
