@@ -14,6 +14,13 @@ android {
         versionName = "0.4.1"
     }
     buildFeatures { compose = true }
+    packaging {
+        resources {
+            // android-mail y android-activation incluyen el mismo aviso.
+            // Se empaqueta una sola copia para evitar el conflicto META-INF.
+            excludes += "/META-INF/NOTICE.md"
+        }
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
