@@ -72,7 +72,7 @@ class MailSyncWorker(context: Context, params: WorkerParameters) : CoroutineWork
                 for (i in 0 until arr.length()) known += arr.optJSONObject(i)?.optString("id").orEmpty()
             }
             var added = 0
-            val notifications = mutableListOf<Triple<String, String, Incoming>>()
+            val notifications = mutableListOf<Triple<String, String, NautaMailTransport.Incoming>>()
             if (sentIds.isNotEmpty()) {
                 val keys = root.keys()
                 while (keys.hasNext()) {

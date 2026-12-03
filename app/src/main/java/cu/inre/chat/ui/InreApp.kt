@@ -107,9 +107,8 @@ fun InreApp(themeMode: String, openChatId: String? = null, onOpenChatHandled: ()
     var downloadDocumentsAuto by remember { mutableStateOf(prefs.getBoolean("download_documents_auto", false)) }
     var downloadAudioAuto by remember { mutableStateOf(prefs.getBoolean("download_audio_auto", false)) }
     var onboardingDone by remember { mutableStateOf(prefs.getBoolean("profile_ready", false)) }
-    // 0..3 presentación (1/4 a 4/4), 4 registro, -2 presentación completada.
-    // La pantalla de bienvenida anterior a 1/4 se eliminó.
-    var introPage by remember { mutableIntStateOf(if (onboardingDone) -2 else 0) }
+    // -1 bienvenida, 0..3 presentación, 4 registro, -2 presentación completada.
+    var introPage by remember { mutableIntStateOf(if (onboardingDone) -2 else -1) }
     var nameInput by remember { mutableStateOf(profileName) }
     var emailInput by remember { mutableStateOf(profileEmail) }
     var tab by remember { mutableStateOf(MainTab.Chats) }
@@ -451,10 +450,11 @@ fun InreApp(themeMode: String, openChatId: String? = null, onOpenChatHandled: ()
                     label = "intro-navigation"
                 ) { step ->
                     when (step) {
+                        -1 -> Welcome(onTheme = onThemeModeChange, onStart = { introPage = 0 })
                         in 0..3 -> Intro(
                             page = step,
                             item = introPages[step],
-                            onBack = { if (step > 0) introPage = step - 1 },
+                            onBack = { introPage = if (step > 0) step - 1 else -1 },
                             onNext = { introPage = if (step < 3) step + 1 else if (onboardingDone) -2 else 4 }
                         )
                         4 -> WelcomeSetup(nameInput, { nameInput = it }, emailInput, { emailInput = it }) {
@@ -468,12 +468,7 @@ fun InreApp(themeMode: String, openChatId: String? = null, onOpenChatHandled: ()
                                 notice = "Perfil local creado. La cuenta todavía no ha sido verificada con Nauta."
                             }
                         }
-                        else -> Intro(
-                            page = 0,
-                            item = introPages[0],
-                            onBack = {},
-                            onNext = { introPage = 1 }
-                        )
+                        else -> Welcome(onTheme = onThemeModeChange, onStart = { introPage = 0 })
                     }
                 }
             } else if (selectedChat != null) {
@@ -640,8 +635,8 @@ fun InreApp(themeMode: String, openChatId: String? = null, onOpenChatHandled: ()
                             { if (mailConfigured) validateSavedAccount() else showMailSetup = true },
                             { if (mailValidated) syncNauta() else { notice = "Primero valida tu cuenta Nauta."; if (!mailConfigured) showMailSetup = true } },
                             { notice = if (mailValidated) "Cuenta Nauta validada: ${mail.email()}." else "Estado de Nauta: $mailStatus. $mailStatusDetail" },
-                            { introPage = 0 },
-                            { prefs.edit().clear().apply(); mail.clearCredentials(); cu.inre.chat.data.cancelNautaSync(context); mailConfigured = false; mailValidated = false; mailStatus = "Cuenta Nauta sin configurar"; mailStatusDetail = ""; chats = emptyList(); contacts = emptyList(); lines = emptyMap(); profileName = ""; profileEmail = ""; profileAvatarUri = null; avatarUris = emptyMap(); onboardingDone = false; introPage = 0 },
+                            { introPage = -1 },
+                            { prefs.edit().clear().apply(); mail.clearCredentials(); cu.inre.chat.data.cancelNautaSync(context); mailConfigured = false; mailValidated = false; mailStatus = "Cuenta Nauta sin configurar"; mailStatusDetail = ""; chats = emptyList(); contacts = emptyList(); lines = emptyMap(); profileName = ""; profileEmail = ""; profileAvatarUri = null; avatarUris = emptyMap(); onboardingDone = false; introPage = -1 },
                             profileAvatarUri, { avatarTargetId = null; avatarPicker.launch(arrayOf("image/*")) },
                             downloadImagesAuto, downloadVideosAuto, downloadDocumentsAuto, downloadAudioAuto, ::setDownloadAuto, notificationsEnabled.value, ::requestNotifications)
                         }
@@ -684,21 +679,8 @@ fun InreApp(themeMode: String, openChatId: String? = null, onOpenChatHandled: ()
         AlertDialog(onDismissRequest = { showAddContact = false; showCreateGroup = false; dialogName = ""; dialogEmail = "" },
             title = { Text(if (isGroup) "Crear grupo" else "Añadir contacto") },
             text = { Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                val lightBackground = MaterialTheme.colorScheme.background.luminance() > 0.5f
-                val dialogInk = if (lightBackground) Color(0xFF19191D) else Color(0xFFF4F4F5)
-                val dialogMuted = if (lightBackground) Color(0xFF484850) else Color(0xFFC5C5CE)
-                val dialogColors = OutlinedTextFieldDefaults.colors(
-                    focusedTextColor = dialogInk, unfocusedTextColor = dialogInk,
-                    focusedContainerColor = MaterialTheme.colorScheme.surface,
-                    unfocusedContainerColor = MaterialTheme.colorScheme.surface,
-                    focusedLabelColor = MaterialTheme.colorScheme.primary,
-                    unfocusedLabelColor = dialogMuted,
-                    cursorColor = MaterialTheme.colorScheme.primary,
-                    focusedBorderColor = MaterialTheme.colorScheme.primary,
-                    unfocusedBorderColor = MaterialTheme.colorScheme.outline
-                )
-                OutlinedTextField(dialogName, { dialogName = it }, label = { Text(if (isGroup) "Nombre del grupo" else "Nombre visible") }, singleLine = true, textStyle = TextStyle(color = dialogInk), colors = dialogColors)
-                if (!isGroup) OutlinedTextField(dialogEmail, { dialogEmail = it }, label = { Text("Correo del contacto") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email), singleLine = true, textStyle = TextStyle(color = dialogInk), colors = dialogColors)
+                OutlinedTextField(dialogName, { dialogName = it }, label = { Text(if (isGroup) "Nombre del grupo" else "Nombre visible") }, singleLine = true)
+                if (!isGroup) OutlinedTextField(dialogEmail, { dialogEmail = it }, label = { Text("Correo del contacto") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email), singleLine = true)
                 Text(if (isGroup) "El grupo se crea localmente. La invitación y sincronización grupal requieren el protocolo INRE." else "Puedes enviarle correos desde INRE aunque utilice Gmail, Outlook, Yahoo u otro proveedor. Sus respuestas aparecerán en este chat cuando lleguen a tu buzón Nauta.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             } },
             confirmButton = { TextButton(onClick = {
@@ -718,28 +700,24 @@ fun InreApp(themeMode: String, openChatId: String? = null, onOpenChatHandled: ()
             title = { Text("Cuenta de correo Nauta") },
             text = { Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("Introduce los datos de la cuenta que INRE utilizará para enviar y recibir tus mensajes.", style = MaterialTheme.typography.bodySmall)
-                val lightBackground = MaterialTheme.colorScheme.background.luminance() > 0.5f
-                val accountInk = if (lightBackground) Color(0xFF19191D) else Color(0xFFF4F4F5)
-                val accountMuted = if (lightBackground) Color(0xFF484850) else Color(0xFFC5C5CE)
                 val accountFieldColors = OutlinedTextFieldDefaults.colors(
-                    focusedTextColor = accountInk,
-                    unfocusedTextColor = accountInk,
-                    disabledTextColor = accountInk.copy(alpha = .65f),
-                    errorTextColor = accountInk,
+                    focusedTextColor = MaterialTheme.colorScheme.onSurface,
+                    unfocusedTextColor = MaterialTheme.colorScheme.onSurface,
                     focusedContainerColor = MaterialTheme.colorScheme.surface,
                     unfocusedContainerColor = MaterialTheme.colorScheme.surface,
                     disabledContainerColor = MaterialTheme.colorScheme.surfaceVariant,
-                    focusedPlaceholderColor = accountMuted,
-                    unfocusedPlaceholderColor = accountMuted,
+                    disabledTextColor = MaterialTheme.colorScheme.onSurface.copy(alpha = .65f),
+                    focusedPlaceholderColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                    unfocusedPlaceholderColor = MaterialTheme.colorScheme.onSurfaceVariant,
                     focusedLabelColor = MaterialTheme.colorScheme.primary,
-                    unfocusedLabelColor = accountMuted,
-                    disabledLabelColor = accountMuted.copy(alpha = .60f),
+                    unfocusedLabelColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                    disabledLabelColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .60f),
                     cursorColor = MaterialTheme.colorScheme.primary,
                     focusedBorderColor = MaterialTheme.colorScheme.primary,
                     unfocusedBorderColor = MaterialTheme.colorScheme.outline
                 )
-                OutlinedTextField(accountInput, { accountInput = it }, label = { Text("Correo Nauta") }, singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email), enabled = !mailBusy, textStyle = TextStyle(color = accountInk), colors = accountFieldColors)
-                OutlinedTextField(mailPassword, { mailPassword = it }, label = { Text("Contraseña Nauta") }, singleLine = true, enabled = !mailBusy, visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(), textStyle = TextStyle(color = accountInk), colors = accountFieldColors)
+                OutlinedTextField(accountInput, { accountInput = it }, label = { Text("Correo Nauta") }, singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email), enabled = !mailBusy, textStyle = TextStyle(color = MaterialTheme.colorScheme.onSurface), colors = accountFieldColors)
+                OutlinedTextField(mailPassword, { mailPassword = it }, label = { Text("Contraseña Nauta") }, singleLine = true, enabled = !mailBusy, visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(), textStyle = TextStyle(color = MaterialTheme.colorScheme.onSurface), colors = accountFieldColors)
                 if (mailBusy) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) { CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp); Text("Validando acceso a IMAP y SMTP…", style = MaterialTheme.typography.bodySmall) }
                 } else if (mailStatusDetail.isNotBlank()) {
@@ -788,6 +766,117 @@ fun InreApp(themeMode: String, openChatId: String? = null, onOpenChatHandled: ()
 }
 
 @Composable
+private fun Welcome(
+    onTheme: (String) -> Unit,
+    onStart: () -> Unit
+) {
+    val colors = MaterialTheme.colorScheme
+    val dark = colors.background.luminance() < 0.5f
+    var expanded by remember { mutableStateOf(false) }
+
+    val background = if (dark) {
+        Brush.verticalGradient(
+            listOf(Color(0xFF25212A), Color(0xFF101114), Color(0xFF0B0C10))
+        )
+    } else {
+        Brush.verticalGradient(
+            listOf(Color(0xFFFFF5F5), Color(0xFFF5F5F8), Color(0xFFEDEFF4))
+        )
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(background)
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 25.dp, vertical = 22.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Box(
+            modifier = Modifier.fillMaxWidth(),
+            contentAlignment = Alignment.CenterEnd
+        ) {
+            TextButton(onClick = { expanded = true }) {
+                Icon(
+                    Icons.Default.DarkMode,
+                    contentDescription = null,
+                    tint = colors.onBackground
+                )
+                Spacer(Modifier.width(6.dp))
+                Text("Apariencia", color = colors.onBackground)
+            }
+
+            DropdownMenu(
+                expanded = expanded,
+                onDismissRequest = { expanded = false }
+            ) {
+                listOf(
+                    "system" to "Automático",
+                    "light" to "Claro",
+                    "dark" to "Oscuro"
+                ).forEach { (key, label) ->
+                    DropdownMenuItem(
+                        text = { Text(label) },
+                        onClick = {
+                            onTheme(key)
+                            expanded = false
+                        }
+                    )
+                }
+            }
+        }
+
+        Spacer(Modifier.height(42.dp))
+
+        Text(
+            "INRE Chat",
+            color = colors.onBackground,
+            fontSize = 32.sp,
+            fontWeight = FontWeight.Bold
+        )
+
+        Spacer(Modifier.height(9.dp))
+
+        Text(
+            "Conecta. Comparte. Conversa.",
+            color = colors.primary,
+            fontSize = 16.sp,
+            fontWeight = FontWeight.SemiBold
+        )
+
+        Spacer(Modifier.height(16.dp))
+
+        Text(
+            "Un espacio de comunicación creado para la comunidad INRE.",
+            color = colors.onBackground.copy(alpha = 0.90f),
+            fontSize = 14.sp
+        )
+
+        Spacer(Modifier.height(48.dp))
+
+        Button(
+            onClick = onStart,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(56.dp),
+            shape = RoundedCornerShape(19.dp)
+        ) {
+            Text("Continuar", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.width(9.dp))
+            Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = null)
+        }
+
+        Spacer(Modifier.height(18.dp))
+
+        Text(
+            "INRE Chat",
+            color = colors.onSurfaceVariant,
+            style = MaterialTheme.typography.labelSmall
+        )
+    }
+}
+
+@Composable
 private fun Intro(
     page: Int,
     item: IntroPage,
@@ -808,12 +897,8 @@ private fun Intro(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            if (page > 0) {
-                IconButton(onClick = onBack) {
-                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Atrás")
-                }
-            } else {
-                Spacer(Modifier.size(48.dp))
+            IconButton(onClick = onBack) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Atrás")
             }
             Spacer(Modifier.weight(1f))
             Text(
@@ -972,28 +1057,24 @@ private fun IntroArtwork(item: IntroPage, dark: Boolean) {
             Text("Conecta. Comparte. Conversa.", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodyMedium)
             Spacer(Modifier.height(34.dp)); Text("Tu espacio de conversación", color = MaterialTheme.colorScheme.onBackground, fontSize = 21.sp, fontWeight = FontWeight.Bold)
             Text("Un mensajero pensado para Cuba, ligero y centrado en tu privacidad.", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
-            val lightBackground = MaterialTheme.colorScheme.background.luminance() > 0.5f
-            val fieldInk = if (lightBackground) Color(0xFF19191D) else Color(0xFFF4F4F5)
-            val fieldMuted = if (lightBackground) Color(0xFF484850) else Color(0xFFC5C5CE)
             val fieldColors = OutlinedTextFieldDefaults.colors(
-                focusedTextColor = fieldInk,
-                unfocusedTextColor = fieldInk,
-                disabledTextColor = fieldInk.copy(alpha = .65f),
-                errorTextColor = fieldInk,
+                focusedTextColor = MaterialTheme.colorScheme.onSurface,
+                unfocusedTextColor = MaterialTheme.colorScheme.onSurface,
                 focusedContainerColor = MaterialTheme.colorScheme.surface,
                 unfocusedContainerColor = MaterialTheme.colorScheme.surface,
                 disabledContainerColor = MaterialTheme.colorScheme.surfaceVariant,
-                focusedPlaceholderColor = fieldMuted,
-                unfocusedPlaceholderColor = fieldMuted,
+                disabledTextColor = MaterialTheme.colorScheme.onSurface.copy(alpha = .65f),
+                focusedPlaceholderColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                unfocusedPlaceholderColor = MaterialTheme.colorScheme.onSurfaceVariant,
                 focusedLabelColor = MaterialTheme.colorScheme.primary,
-                unfocusedLabelColor = fieldMuted,
-                disabledLabelColor = fieldMuted.copy(alpha = .60f),
+                unfocusedLabelColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                disabledLabelColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .60f),
                 cursorColor = MaterialTheme.colorScheme.primary,
                 focusedBorderColor = MaterialTheme.colorScheme.primary,
                 unfocusedBorderColor = MaterialTheme.colorScheme.outline
             )
-            Spacer(Modifier.height(24.dp)); OutlinedTextField(name, onName, modifier = Modifier.fillMaxWidth(), label = { Text("Nombre visible") }, singleLine = true, textStyle = TextStyle(color = fieldInk), colors = fieldColors)
-            Spacer(Modifier.height(10.dp)); OutlinedTextField(email, onEmail, modifier = Modifier.fillMaxWidth(), label = { Text("Correo Nauta (@nauta.cu)") }, singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email), textStyle = TextStyle(color = fieldInk), colors = fieldColors)
+            Spacer(Modifier.height(24.dp)); OutlinedTextField(name, onName, modifier = Modifier.fillMaxWidth(), label = { Text("Nombre visible") }, singleLine = true, textStyle = TextStyle(color = MaterialTheme.colorScheme.onSurface), colors = fieldColors)
+            Spacer(Modifier.height(10.dp)); OutlinedTextField(email, onEmail, modifier = Modifier.fillMaxWidth(), label = { Text("Correo Nauta (@nauta.cu)") }, singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email), textStyle = TextStyle(color = MaterialTheme.colorScheme.onSurface), colors = fieldColors)
             Spacer(Modifier.height(18.dp)); Button(onClick = onContinue, modifier = Modifier.fillMaxWidth().height(54.dp), shape = RoundedCornerShape(17.dp)) { Text("Crear perfil local", fontWeight = FontWeight.Bold) }
             Spacer(Modifier.height(12.dp)); Text("Este paso crea un perfil en el dispositivo; todavía no verifica la cuenta ni activa el envío de mensajes.", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall)
         }
