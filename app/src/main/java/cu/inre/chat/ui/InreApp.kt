@@ -327,10 +327,17 @@ fun InreApp(themeMode: String, onThemeModeChange: (String) -> Unit) {
                             tonalElevation = 0.dp,
                             windowInsets = WindowInsets(0, 0, 0, 0)
                         ) {
-                            NavigationBarItem(selected = tab == MainTab.Chats, onClick = { tab = MainTab.Chats }, icon = { Icon(Icons.Default.ChatBubble, null) }, label = { Text("Chats") })
-                            NavigationBarItem(selected = tab == MainTab.Contacts, onClick = { tab = MainTab.Contacts }, icon = { Icon(Icons.Default.People, null) }, label = { Text("Contactos") })
-                            NavigationBarItem(selected = tab == MainTab.Groups, onClick = { tab = MainTab.Groups }, icon = { Icon(Icons.Default.Groups, null) }, label = { Text("Grupos") })
-                            NavigationBarItem(selected = tab == MainTab.Settings, onClick = { tab = MainTab.Settings }, icon = { Icon(Icons.Default.Settings, null) }, label = { Text("Ajustes") })
+                            val navColors = NavigationBarItemDefaults.colors(
+                                selectedIconColor = InreRed,
+                                selectedTextColor = InreRed,
+                                indicatorColor = InreRed.copy(alpha = 0.12f),
+                                unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            NavigationBarItem(selected = tab == MainTab.Chats, onClick = { tab = MainTab.Chats }, icon = { Icon(Icons.Default.ChatBubble, null) }, label = { Text("Chats") }, colors = navColors)
+                            NavigationBarItem(selected = tab == MainTab.Contacts, onClick = { tab = MainTab.Contacts }, icon = { Icon(Icons.Default.People, null) }, label = { Text("Contactos") }, colors = navColors)
+                            NavigationBarItem(selected = tab == MainTab.Groups, onClick = { tab = MainTab.Groups }, icon = { Icon(Icons.Default.Groups, null) }, label = { Text("Grupos") }, colors = navColors)
+                            NavigationBarItem(selected = tab == MainTab.Settings, onClick = { tab = MainTab.Settings }, icon = { Icon(Icons.Default.Settings, null) }, label = { Text("Ajustes") }, colors = navColors)
                         }
                     }
                 }
@@ -363,8 +370,17 @@ fun InreApp(themeMode: String, onThemeModeChange: (String) -> Unit) {
             title = { Text("Cuenta de correo Nauta") },
             text = { Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("Introduce los datos de la cuenta que INRE utilizará para enviar y recibir tus mensajes.", style = MaterialTheme.typography.bodySmall)
-                OutlinedTextField(accountInput, { accountInput = it }, label = { Text("Correo Nauta") }, singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email), enabled = !mailBusy)
-                OutlinedTextField(mailPassword, { mailPassword = it }, label = { Text("Contraseña Nauta") }, singleLine = true, enabled = !mailBusy, visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation())
+                val accountFieldColors = OutlinedTextFieldDefaults.colors(
+                    focusedTextColor = MaterialTheme.colorScheme.onSurface,
+                    unfocusedTextColor = MaterialTheme.colorScheme.onSurface,
+                    focusedLabelColor = MaterialTheme.colorScheme.primary,
+                    unfocusedLabelColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                    cursorColor = MaterialTheme.colorScheme.primary,
+                    focusedBorderColor = MaterialTheme.colorScheme.primary,
+                    unfocusedBorderColor = MaterialTheme.colorScheme.outline
+                )
+                OutlinedTextField(accountInput, { accountInput = it }, label = { Text("Correo Nauta") }, singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email), enabled = !mailBusy, colors = accountFieldColors)
+                OutlinedTextField(mailPassword, { mailPassword = it }, label = { Text("Contraseña Nauta") }, singleLine = true, enabled = !mailBusy, visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(), colors = accountFieldColors)
                 if (mailBusy) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) { CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp); Text("Validando acceso a IMAP y SMTP…", style = MaterialTheme.typography.bodySmall) }
                 } else if (mailStatusDetail.isNotBlank()) {
@@ -494,7 +510,7 @@ private fun Welcome(
 
         Text(
             "Un espacio de comunicación creado para la comunidad INRE.",
-            color = colors.onBackground.copy(alpha = 0.72f),
+            color = colors.onBackground.copy(alpha = 0.90f),
             fontSize = 14.sp
         )
 
@@ -516,7 +532,7 @@ private fun Welcome(
 
         Text(
             "INRE Chat",
-            color = colors.onBackground.copy(alpha = 0.40f),
+            color = colors.onBackground.copy(alpha = 0.68f),
             style = MaterialTheme.typography.labelSmall
         )
     }
@@ -703,8 +719,17 @@ private fun IntroArtwork(item: IntroPage, dark: Boolean) {
             Text("Conecta. Comparte. Conversa.", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodyMedium)
             Spacer(Modifier.height(34.dp)); Text("Tu espacio de conversación", color = MaterialTheme.colorScheme.onBackground, fontSize = 21.sp, fontWeight = FontWeight.Bold)
             Text("Un mensajero pensado para Cuba, ligero y centrado en tu privacidad.", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
-            Spacer(Modifier.height(24.dp)); OutlinedTextField(name, onName, modifier = Modifier.fillMaxWidth(), label = { Text("Nombre visible") }, singleLine = true)
-            Spacer(Modifier.height(10.dp)); OutlinedTextField(email, onEmail, modifier = Modifier.fillMaxWidth(), label = { Text("Correo Nauta (@nauta.cu)") }, singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email))
+            val fieldColors = OutlinedTextFieldDefaults.colors(
+                focusedTextColor = MaterialTheme.colorScheme.onSurface,
+                unfocusedTextColor = MaterialTheme.colorScheme.onSurface,
+                focusedLabelColor = MaterialTheme.colorScheme.primary,
+                unfocusedLabelColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                cursorColor = MaterialTheme.colorScheme.primary,
+                focusedBorderColor = MaterialTheme.colorScheme.primary,
+                unfocusedBorderColor = MaterialTheme.colorScheme.outline
+            )
+            Spacer(Modifier.height(24.dp)); OutlinedTextField(name, onName, modifier = Modifier.fillMaxWidth(), label = { Text("Nombre visible") }, singleLine = true, colors = fieldColors)
+            Spacer(Modifier.height(10.dp)); OutlinedTextField(email, onEmail, modifier = Modifier.fillMaxWidth(), label = { Text("Correo Nauta (@nauta.cu)") }, singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email), colors = fieldColors)
             Spacer(Modifier.height(18.dp)); Button(onClick = onContinue, modifier = Modifier.fillMaxWidth().height(54.dp), shape = RoundedCornerShape(17.dp)) { Text("Crear perfil local", fontWeight = FontWeight.Bold) }
             Spacer(Modifier.height(12.dp)); Text("Este paso crea un perfil en el dispositivo; todavía no verifica la cuenta ni activa el envío de mensajes.", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall)
         }

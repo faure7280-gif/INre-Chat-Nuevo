@@ -1,4 +1,4 @@
-# INRE Chat 0.4.4 — validación de cuenta Nauta
+# INRE Chat 0.4.6 — conexión Nauta y correcciones de interfaz
 
 Proyecto Android nativo en Kotlin + Jetpack Compose. Conserva la interfaz roja/negra, la presentación inicial y la barra inferior flotante de la versión 0.3.3.
 
@@ -48,8 +48,14 @@ No se ha podido probar la autenticación ni la entrega real contra una cuenta Na
 El workflow de GitHub Actions compila `assembleDebug` y publica el APK como artefacto. El código de esta entrega no ha podido compilarse aquí porque el entorno de trabajo no dispone de Gradle ni de `gradle-wrapper.jar`.
 
 
-## 0.4.5 – interfaz, temas y teclado
-- La aplicación utiliza una única paleta completa de Material 3 para modo claro y oscuro.
-- La pantalla de registro y las burbujas de conversación usan colores de texto con contraste adecuado.
-- El área de contenido de las pestañas tiene tamaño flexible para mantener visible la barra flotante inferior.
-- La pantalla de conversación aplica ajuste del teclado (IME) y `adjustResize` para mantener el compositor encima del teclado.
+## 0.4.6 – correcciones de conexión y contraste
+- La comprobación de cuenta utiliza los endpoints documentados de Nauta: IMAP `imap.nauta.cu:143` y SMTP `smtp.nauta.cu:25`; deja de intentar primero puertos TLS alternativos no confirmados.
+- IMAP y SMTP se autentican por separado. Si falla el segundo, el estado informa que IMAP sí aceptó la cuenta y muestra el motivo del fallo SMTP.
+- STARTTLS es oportunista: se negocia si el servidor lo anuncia. Si el servidor no lo ofrece, la conexión puede continuar sin cifrado; la app advierte de ese riesgo.
+- Envío y recepción utilizan los mismos servidores, puertos y configuración de seguridad que la validación.
+- Se mejoró la extracción de mensajes MIME de texto y la lectura de identificadores/campos del mensaje.
+- La pestaña seleccionada de la barra flotante utiliza el rojo de INRE.
+- Se reforzó el contraste de los textos y campos de registro/configuración en el tema claro.
+
+## Verificación pendiente
+Este entorno no dispone de Gradle, del wrapper JAR ni de acceso DNS a los servidores Nauta, por lo que aquí no se puede certificar una compilación ni una entrega real entre dos cuentas. El proyecto queda preparado para que GitHub Actions ejecute `assembleDebug`; la autenticación y el intercambio real deben confirmarse instalando el APK y probando dos cuentas Nauta activas. No se debe considerar validada una cuenta hasta que la app muestre que ambos servicios aceptaron las credenciales.
