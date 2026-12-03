@@ -19,6 +19,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -81,7 +83,7 @@ fun InreApp(themeMode: String, onThemeModeChange: (String) -> Unit) {
     var notice by remember { mutableStateOf("") }
     val introPages = remember {
         listOf(
-            IntroPage("Conversaciones", "Conecta con otras personas en conversaciones individuales y grupales.", Icons.AutoMirrored.Filled.Message),
+            IntroPage("Conversaciones", "Conecta con otras personas en conversaciones individuales y grupales.", Icons.Default.ChatBubbleOutline),
             IntroPage("Comparte tus archivos", "Prepara el envío de fotografías, vídeos, notas de voz y documentos.", Icons.Default.Image),
             IntroPage("Pensado para Internet lento", "Una experiencia diseñada para conexiones inestables y operaciones pendientes.", Icons.Default.Sync),
             IntroPage("Privacidad y seguridad", "La protección de tus datos será una prioridad en cada función de INRE.", Icons.Default.Lock)
