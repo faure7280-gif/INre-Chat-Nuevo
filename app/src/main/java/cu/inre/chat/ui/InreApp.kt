@@ -1,12 +1,14 @@
 package cu.inre.chat.ui
 
 import android.content.Context
+import cu.inre.chat.data.NautaMailTransport
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.border
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -31,8 +33,6 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.ui.text.font.FontWeight
@@ -62,6 +62,12 @@ private val Ink = Color(0xFF101115)
 fun InreApp(themeMode: String, onThemeModeChange: (String) -> Unit) {
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("inre_local", Context.MODE_PRIVATE) }
+    val mail = remember { NautaMailTransport(context) }
+    val scope = rememberCoroutineScope()
+    var mailConfigured by remember { mutableStateOf(mail.hasCredentials()) }
+    var showMailSetup by remember { mutableStateOf(false) }
+    var mailPassword by remember { mutableStateOf("") }
+    var mailBusy by remember { mutableStateOf(false) }
     var profileName by remember { mutableStateOf(prefs.getString("name", "") ?: "") }
     var profileEmail by remember { mutableStateOf(prefs.getString("email", "") ?: "") }
     var onboardingDone by remember { mutableStateOf(prefs.getBoolean("profile_ready", false)) }
@@ -95,21 +101,81 @@ fun InreApp(themeMode: String, onThemeModeChange: (String) -> Unit) {
     }
     fun openContact(contact: ChatItem) {
         val existing = chats.firstOrNull { it.email.equals(contact.email, true) }
-        selectedChat = existing ?: contact.copy(preview = "Inicia una conversación", time = "")
+        val stable = existing ?: contact.copy(id = "mail-${contact.email.lowercase()}", preview = "Inicia una conversación", time = "")
+        if (existing == null) { chats = listOf(stable) + chats; saveAll() }
+        selectedChat = stable
+    }
+    fun syncNauta() {
+        if (!mailConfigured || mailBusy) return
+        mailBusy = true
+        scope.launch {
+            val pending = runCatching { JSONArray(prefs.getString("inre_outbox", "[]") ?: "[]") }.getOrElse { JSONArray() }
+            val stillPending = JSONArray()
+            for (i in 0 until pending.length()) {
+                val item = pending.optJSONObject(i) ?: continue
+                val sent = mail.send(item.optString("to"), item.optString("senderName"), item.optString("text"), item.optString("id"))
+                if (sent.isFailure) stillPending.put(item)
+            }
+            prefs.edit().putString("inre_outbox", stillPending.toString()).apply()
+            val result = mail.receive()
+            result.onSuccess { incoming ->
+                var updatedLines = lines.toMutableMap()
+                var updatedChats = chats.toMutableList()
+                var updatedContacts = contacts.toMutableList()
+                var count = 0
+                incoming.forEach { item ->
+                    val duplicate = updatedLines.values.flatten().any { it.id == item.id }
+                    if (!duplicate) {
+                        val contact = updatedContacts.firstOrNull { it.email.equals(item.sender, true) }
+                        val chat = updatedChats.firstOrNull { it.email.equals(item.sender, true) }
+                            ?: ChatItem("mail-${item.sender.lowercase()}", contact?.title ?: item.senderName, item.sender, item.text, SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(item.timestamp))).also { updatedChats.add(0, it) }
+                        val time = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(item.timestamp))
+                        updatedLines[chat.id] = (updatedLines[chat.id] ?: emptyList()) + ChatLine(item.id, item.text, false, time)
+                        updatedChats.removeAll { it.id == chat.id }; updatedChats.add(0, chat.copy(preview = item.text, time = time))
+                        if (contact == null) updatedContacts.add(ChatItem("c-${item.sender}", item.senderName, item.sender, item.text, time))
+                        count++
+                    }
+                }
+                lines = updatedLines; chats = updatedChats; contacts = updatedContacts
+                saveAll()
+                if (count > 0) notice = "Llegaron $count mensaje(s) nuevo(s) por Nauta." else notice = "Buzón Nauta revisado. No hay mensajes nuevos."
+            }.onFailure { notice = "No se pudo revisar Nauta: ${it.message ?: "comprueba conexión y contraseña"}" }
+            mailBusy = false
+        }
     }
     fun sendLocal() {
         val target = selectedChat ?: return
         val value = composer.trim()
         if (value.isEmpty()) return
+        if (target.group) { notice = "El envío a grupos aún no está disponible; Nauta permite por ahora chats individuales."; return }
+        if (!mailConfigured) { showMailSetup = true; notice = "Configura tu cuenta Nauta para enviar mensajes."; return }
         val now = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
-        val key = target.id
+        val lineId = System.currentTimeMillis().toString()
         val updated = lines.toMutableMap()
-        updated[key] = (updated[key] ?: emptyList()) + ChatLine(System.currentTimeMillis().toString(), value, true, now)
+        updated[target.id] = (updated[target.id] ?: emptyList()) + ChatLine(lineId, value, true, now)
         lines = updated
         val current = target.copy(preview = value, time = now)
         chats = listOf(current) + chats.filterNot { it.id == current.id }
         saveAll(); composer = ""
-        notice = "Guardado en este teléfono. El envío Nauta se habilitará tras validar un transporte seguro."
+        mailBusy = true
+        notice = "Enviando por correo Nauta…"
+        scope.launch {
+            val result = mail.send(target.email, profileName, value, lineId)
+            result.onSuccess { notice = "Mensaje enviado a ${target.email}. La entrega depende del servicio Nauta." }
+                .onFailure {
+                    val queue = runCatching { JSONArray(prefs.getString("inre_outbox", "[]") ?: "[]") }.getOrElse { JSONArray() }
+                    queue.put(JSONObject().put("id", lineId).put("to", target.email).put("senderName", profileName).put("text", value))
+                    prefs.edit().putString("inre_outbox", queue.toString()).apply()
+                    cu.inre.chat.data.scheduleNautaSync(context)
+                    notice = "Sin conexión con Nauta. El mensaje quedó pendiente y se reintentará automáticamente."
+                }
+            mailBusy = false
+        }
+    }
+    LaunchedEffect(onboardingDone, mailConfigured) {
+        if (onboardingDone && mailConfigured) {
+            while (true) { syncNauta(); delay(60_000) }
+        }
     }
 
     val darkMode = when (themeMode) { "light" -> false; "dark" -> true; else -> isSystemInDarkTheme() }
@@ -151,7 +217,7 @@ fun InreApp(themeMode: String, onThemeModeChange: (String) -> Unit) {
                         Avatar(target.title, 42)
                         Column(Modifier.weight(1f).padding(start = 10.dp)) {
                             Text(target.title, fontWeight = FontWeight.SemiBold)
-                            Text(if (target.group) "Grupo · mensajes locales" else target.email, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(if (target.group) "Grupo · envío aún no disponible" else target.email, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         IconButton(onClick = { notice = "Los detalles del contacto estarán disponibles al activar la red INRE." }) { Icon(Icons.Default.Info, "Información") }
                     }
@@ -161,13 +227,13 @@ fun InreApp(themeMode: String, onThemeModeChange: (String) -> Unit) {
                             Column(Modifier.align(Alignment.Center).padding(28.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                                 Avatar(target.title, 64)
                                 Spacer(Modifier.height(12.dp)); Text(target.title, fontWeight = FontWeight.Bold, fontSize = 20.sp)
-                                Text("Los mensajes que escribas se guardan localmente en este dispositivo.", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                                Text("Los mensajes se muestran aquí usando tu buzón Nauta como transporte.", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
                             }
                         } else LazyColumn(Modifier.fillMaxSize().padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             items(conversation, key = { it.id }) { line ->
                                 Row(Modifier.fillMaxWidth(), horizontalArrangement = if (line.mine) Arrangement.End else Arrangement.Start) {
                                     Column(Modifier.clip(RoundedCornerShape(18.dp)).background(if (line.mine) Color(0xFF7E202B) else MaterialTheme.colorScheme.surface).padding(horizontal = 14.dp, vertical = 9.dp).widthIn(max = 290.dp)) {
-                                        Text(line.text); Text(line.time + " · local", style = MaterialTheme.typography.labelSmall, color = Color.White.copy(alpha = .65f), modifier = Modifier.align(Alignment.End))
+                                        Text(line.text); Text(line.time + if (line.mine) " · tú" else " · Nauta", style = MaterialTheme.typography.labelSmall, color = Color.White.copy(alpha = .65f), modifier = Modifier.align(Alignment.End))
                                     }
                                 }
                             }
@@ -184,7 +250,7 @@ fun InreApp(themeMode: String, onThemeModeChange: (String) -> Unit) {
                 Column(Modifier.fillMaxSize()) {
                     Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp, top = 18.dp, bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) { Text("INRE", fontSize = 27.sp, fontWeight = FontWeight.Black, letterSpacing = 1.4.sp); Text("CHAT", color = InreRed, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 3.sp) }
-                        IconButton(onClick = { notice = "Sincronización Nauta pendiente de configuración segura." }) { Icon(Icons.Default.Sync, "Sincronizar") }
+                        IconButton(onClick = { if (!mailConfigured) showMailSetup = true else syncNauta() }) { Icon(if (mailBusy) Icons.Default.Sync else Icons.Default.Sync, "Sincronizar") }
                         Avatar(profileName, 38)
                     }
                     if (notice.isNotBlank()) Text(notice, modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 4.dp), color = MaterialTheme.colorScheme.secondary, style = MaterialTheme.typography.labelSmall)
@@ -193,17 +259,32 @@ fun InreApp(themeMode: String, onThemeModeChange: (String) -> Unit) {
                             MainTab.Chats -> ChatsPage(chats, search, { search = it }, { selectedChat = it }, { tab = MainTab.Contacts })
                             MainTab.Contacts -> ContactsPage(contacts, search, { search = it }, { openContact(it) }, { showAddContact = true })
                             MainTab.Groups -> GroupsPage(chats.filter { it.group }, { selectedChat = it }, { showCreateGroup = true })
-                            MainTab.Settings -> SettingsPage(profileName, profileEmail, themeMode, onThemeModeChange,
-                            { notice = "Los datos locales se conservan en este teléfono. No existe todavía una sincronización activa." },
+                            MainTab.Settings -> SettingsPage(profileName, profileEmail, themeMode, onThemeModeChange, mailConfigured,
+                            { showMailSetup = true },
+                            { if (mailConfigured) syncNauta() else showMailSetup = true },
                             { introPage = -1 },
-                            { prefs.edit().clear().apply(); chats = emptyList(); contacts = emptyList(); lines = emptyMap(); profileName = ""; profileEmail = ""; onboardingDone = false; introPage = -1 })
+                            { prefs.edit().clear().apply(); mail.clearCredentials(); cu.inre.chat.data.cancelNautaSync(context); mailConfigured = false; chats = emptyList(); contacts = emptyList(); lines = emptyMap(); profileName = ""; profileEmail = ""; onboardingDone = false; introPage = -1 })
                         }
                     }
-                    NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
-                        NavigationBarItem(selected = tab == MainTab.Chats, onClick = { tab = MainTab.Chats }, icon = { Icon(Icons.Default.ChatBubble, null) }, label = { Text("Chats") })
-                        NavigationBarItem(selected = tab == MainTab.Contacts, onClick = { tab = MainTab.Contacts }, icon = { Icon(Icons.Default.People, null) }, label = { Text("Contactos") })
-                        NavigationBarItem(selected = tab == MainTab.Groups, onClick = { tab = MainTab.Groups }, icon = { Icon(Icons.Default.Groups, null) }, label = { Text("Grupos") })
-                        NavigationBarItem(selected = tab == MainTab.Settings, onClick = { tab = MainTab.Settings }, icon = { Icon(Icons.Default.Settings, null) }, label = { Text("Ajustes") })
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 10.dp)
+                            .shadow(12.dp, RoundedCornerShape(28.dp)),
+                        shape = RoundedCornerShape(28.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        tonalElevation = 8.dp
+                    ) {
+                        NavigationBar(
+                            modifier = Modifier.clip(RoundedCornerShape(28.dp)),
+                            containerColor = MaterialTheme.colorScheme.surface,
+                            tonalElevation = 0.dp
+                        ) {
+                            NavigationBarItem(selected = tab == MainTab.Chats, onClick = { tab = MainTab.Chats }, icon = { Icon(Icons.Default.ChatBubble, null) }, label = { Text("Chats") })
+                            NavigationBarItem(selected = tab == MainTab.Contacts, onClick = { tab = MainTab.Contacts }, icon = { Icon(Icons.Default.People, null) }, label = { Text("Contactos") })
+                            NavigationBarItem(selected = tab == MainTab.Groups, onClick = { tab = MainTab.Groups }, icon = { Icon(Icons.Default.Groups, null) }, label = { Text("Grupos") })
+                            NavigationBarItem(selected = tab == MainTab.Settings, onClick = { tab = MainTab.Settings }, icon = { Icon(Icons.Default.Settings, null) }, label = { Text("Ajustes") })
+                        }
                     }
                 }
             }
@@ -228,6 +309,25 @@ fun InreApp(themeMode: String, onThemeModeChange: (String) -> Unit) {
                 }
             }) { Text("Guardar") } },
             dismissButton = { TextButton(onClick = { showAddContact = false; showCreateGroup = false }) { Text("Cancelar") } })
+    }
+
+    if (showMailSetup) {
+        var accountInput by remember(showMailSetup) { mutableStateOf(profileEmail) }
+        AlertDialog(onDismissRequest = { showMailSetup = false; mailPassword = "" },
+            title = { Text("Conectar correo Nauta") },
+            text = { Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(accountInput, { accountInput = it }, label = { Text("Correo @nauta.cu") }, singleLine = true)
+                OutlinedTextField(mailPassword, { mailPassword = it }, label = { Text("Contraseña Nauta") }, singleLine = true, visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation())
+                Text("INRE usará smtp.nauta.cu e imap.nauta.cu para enviar y recibir. La configuración estándar de Nauta puede usar conexiones sin cifrado; evita reutilizar una contraseña importante.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            } },
+            confirmButton = { TextButton(onClick = {
+                val clean = accountInput.trim().lowercase()
+                if (clean.matches(Regex("^[a-z0-9._%+-]+@nauta\\.cu$")) && mailPassword.isNotBlank()) {
+                    mail.saveCredentials(clean, mailPassword); mailConfigured = true; cu.inre.chat.data.scheduleNautaSync(context); profileEmail = clean
+                    prefs.edit().putString("email", clean).apply(); showMailSetup = false; mailPassword = ""; notice = "Cuenta Nauta guardada. Comprobando el buzón…"; syncNauta()
+                } else notice = "Introduce un correo @nauta.cu y su contraseña."
+            }) { Text("Guardar y conectar") } },
+            dismissButton = { TextButton(onClick = { showMailSetup = false; mailPassword = "" }) { Text("Cancelar") } })
     }
 }
 
@@ -292,18 +392,7 @@ private fun Welcome(
             }
         }
 
-        Spacer(Modifier.height(34.dp))
-
-        Image(
-            painter = painterResource(id = cu.inre.chat.R.drawable.inre_logo),
-            contentDescription = "Logotipo oficial de INRE Chat",
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(190.dp),
-            contentScale = ContentScale.Fit
-        )
-
-        Spacer(Modifier.height(20.dp))
+        Spacer(Modifier.height(42.dp))
 
         Text(
             "INRE Chat",
@@ -556,8 +645,8 @@ private fun IntroArtwork(item: IntroPage, dark: Boolean) {
 @Composable private fun GroupsPage(groups: List<ChatItem>, onOpen: (ChatItem) -> Unit, onCreate: () -> Unit) {
     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) { Row(verticalAlignment = Alignment.CenterVertically) { Text("Grupos", fontSize = 22.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f)); IconButton(onClick = onCreate) { Icon(Icons.Default.Add, "Crear grupo") } }; if (groups.isEmpty()) EmptyState(Icons.Default.Groups, "Conversa en grupo", "Crea espacios para familia, amigos o compañeros.", "Crear grupo", onCreate) else LazyColumn { items(groups, key = { it.id }) { g -> Row(Modifier.fillMaxWidth().clickable { onOpen(g) }.padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) { Avatar(g.title, 48); Column(Modifier.padding(start = 12.dp)) { Text(g.title, fontWeight = FontWeight.SemiBold); Text(g.preview, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall) } } } } }
 }
-@Composable private fun SettingsPage(name: String, email: String, theme: String, onTheme: (String) -> Unit, onInfo: () -> Unit, onReplayIntro: () -> Unit, onReset: () -> Unit) {
-    Column(Modifier.fillMaxSize().padding(20.dp)) { Text("Ajustes", fontSize = 23.sp, fontWeight = FontWeight.Bold); Spacer(Modifier.height(18.dp)); Row(verticalAlignment = Alignment.CenterVertically) { Avatar(name, 58); Column(Modifier.padding(start = 12.dp)) { Text(name, fontWeight = FontWeight.Bold); Text(email, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall) } }; HorizontalDivider(Modifier.padding(vertical = 18.dp)); Text("APARIENCIA", color = InreRed, style = MaterialTheme.typography.labelSmall, letterSpacing = 1.4.sp); listOf("system" to "Automática", "dark" to "Oscura", "light" to "Clara").forEach { (v, label) -> Row(Modifier.fillMaxWidth().clickable { onTheme(v) }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) { Text(label, Modifier.weight(1f)); RadioButton(selected = theme == v, onClick = { onTheme(v) }) } }; HorizontalDivider(Modifier.padding(vertical = 12.dp)); Text("PRIVACIDAD Y ALMACENAMIENTO", color = InreRed, style = MaterialTheme.typography.labelSmall, letterSpacing = 1.1.sp); Text("Los perfiles y mensajes de esta versión se guardan localmente. No hay servidor INRE ni sincronización activa.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(vertical = 8.dp)); OutlinedButton(onClick = onInfo, modifier = Modifier.fillMaxWidth()) { Icon(Icons.Default.Info, null); Spacer(Modifier.width(8.dp)); Text("Estado de conexión") }; Spacer(Modifier.height(8.dp)); OutlinedButton(onClick = onReplayIntro, modifier = Modifier.fillMaxWidth()) { Icon(Icons.Default.AutoAwesome, null); Spacer(Modifier.width(8.dp)); Text("Volver a ver la presentación") }; Spacer(Modifier.weight(1f)); TextButton(onClick = onReset, modifier = Modifier.align(Alignment.End)) { Text("Borrar datos locales y salir", color = InreRed) }; Text("INRE Chat · Proyecto en desarrollo", modifier = Modifier.align(Alignment.CenterHorizontally), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall) }
+@Composable private fun SettingsPage(name: String, email: String, theme: String, onTheme: (String) -> Unit, mailConfigured: Boolean, onMailConfig: () -> Unit, onSync: () -> Unit, onInfo: () -> Unit, onReplayIntro: () -> Unit, onReset: () -> Unit) {
+    Column(Modifier.fillMaxSize().padding(20.dp)) { Text("Ajustes", fontSize = 23.sp, fontWeight = FontWeight.Bold); Spacer(Modifier.height(18.dp)); Row(verticalAlignment = Alignment.CenterVertically) { Avatar(name, 58); Column(Modifier.padding(start = 12.dp)) { Text(name, fontWeight = FontWeight.Bold); Text(email, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall) } }; HorizontalDivider(Modifier.padding(vertical = 18.dp)); Text("APARIENCIA", color = InreRed, style = MaterialTheme.typography.labelSmall, letterSpacing = 1.4.sp); listOf("system" to "Automática", "dark" to "Oscura", "light" to "Clara").forEach { (v, label) -> Row(Modifier.fillMaxWidth().clickable { onTheme(v) }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) { Text(label, Modifier.weight(1f)); RadioButton(selected = theme == v, onClick = { onTheme(v) }) } }; HorizontalDivider(Modifier.padding(vertical = 12.dp)); Text("PRIVACIDAD Y ALMACENAMIENTO", color = InreRed, style = MaterialTheme.typography.labelSmall, letterSpacing = 1.1.sp); Text("Los mensajes se envían y reciben mediante el buzón Nauta y se muestran dentro de INRE Chat.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(vertical = 8.dp)); OutlinedButton(onClick = onMailConfig, modifier = Modifier.fillMaxWidth()) { Icon(Icons.Default.Email, null); Spacer(Modifier.width(8.dp)); Text(if (mailConfigured) "Cuenta Nauta configurada · cambiar" else "Configurar cuenta Nauta") }; Spacer(Modifier.height(8.dp)); OutlinedButton(onClick = onSync, modifier = Modifier.fillMaxWidth()) { Icon(Icons.Default.Sync, null); Spacer(Modifier.width(8.dp)); Text("Comprobar mensajes nuevos") }; Spacer(Modifier.height(8.dp)); OutlinedButton(onClick = onInfo, modifier = Modifier.fillMaxWidth()) { Icon(Icons.Default.Info, null); Spacer(Modifier.width(8.dp)); Text("Estado de conexión") }; Spacer(Modifier.height(8.dp)); OutlinedButton(onClick = onReplayIntro, modifier = Modifier.fillMaxWidth()) { Icon(Icons.Default.AutoAwesome, null); Spacer(Modifier.width(8.dp)); Text("Volver a ver la presentación") }; Spacer(Modifier.weight(1f)); TextButton(onClick = onReset, modifier = Modifier.align(Alignment.End)) { Text("Borrar datos locales y salir", color = InreRed) }; Text("INRE Chat · Proyecto en desarrollo", modifier = Modifier.align(Alignment.CenterHorizontally), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall) }
 }
 @Composable private fun EmptyState(icon: androidx.compose.ui.graphics.vector.ImageVector, title: String, detail: String, action: String, onAction: () -> Unit) { Column(Modifier.fillMaxWidth().padding(top = 70.dp), horizontalAlignment = Alignment.CenterHorizontally) { Box(Modifier.size(76.dp).clip(CircleShape).background(InreRed.copy(alpha = .13f)), contentAlignment = Alignment.Center) { Icon(icon, null, tint = InreRed, modifier = Modifier.size(34.dp)) }; Spacer(Modifier.height(18.dp)); Text(title, fontWeight = FontWeight.Bold, fontSize = 18.sp); Text(detail, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 6.dp, bottom = 18.dp)); Button(onClick = onAction, shape = RoundedCornerShape(14.dp)) { Text(action) } } }
 @Composable private fun Avatar(label: String, size: Int) { val letter = label.trim().firstOrNull()?.uppercase() ?: "I"; Box(Modifier.size(size.dp).clip(CircleShape).background(Brush.linearGradient(listOf(InreRed, Color(0xFF681D2A)))), contentAlignment = Alignment.Center) { Text(letter, color = Color.White, fontSize = (size / 2.3).sp, fontWeight = FontWeight.Bold) } }

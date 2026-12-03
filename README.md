@@ -1,42 +1,46 @@
-# INRE Chat 0.3.2
+# INRE Chat 0.4.0 — transporte por correo Nauta
 
-Aplicación Android nativa en Kotlin + Jetpack Compose. El nombre que aparece en el teléfono sigue siendo **INRE Chat**. El repositorio nuevo se llama **INre Chat Nuevo**.
+Proyecto Android nativo en Kotlin + Jetpack Compose. Conserva la interfaz roja/negra, la presentación inicial y la barra inferior flotante de la versión 0.3.3.
 
-## Estado de esta versión
+## Qué incorpora esta versión
 
-Esta versión conserva la interfaz y la presentación restaurada de 0.3.1 y corrige el problema de compilación causado por el repositorio IMAP/SMTP heredado que importaba `javax.mail` sin tener una implementación incluida.
+- Configuración de una cuenta `@nauta.cu` desde Ajustes.
+- Almacenamiento cifrado local de la contraseña mediante Android Keystore / EncryptedSharedPreferences.
+- Envío de mensajes individuales como correos con asunto `[INRE]` y contenido estructurado.
+- Lectura de la bandeja IMAP y conversión de mensajes `[INRE]` en burbujas dentro de la conversación.
+- Actualización manual y consulta automática mientras INRE está abierta (aprox. cada minuto).
+- Sincronización periódica en segundo plano con WorkManager (mínimo Android de 15 minutos, sujeto a restricciones del sistema).
+- Contactos y conversaciones recibidos se agregan localmente.
+- Se conservan los mensajes y la interfaz en el teléfono.
 
-- Bienvenida y recorrido de cuatro pantallas.
-- Registro de perfil local con nombre visible y dirección `@nauta.cu`.
-- Pestañas de Chats, Contactos, Grupos y Ajustes.
-- Contactos y grupos locales.
-- Conversaciones de prueba y almacenamiento local.
-- Búsqueda local de chats y contactos.
-- Temas claro, oscuro y automático.
-- Logotipo e iconos de la aplicación conservados.
-- GitHub Actions compila una APK de depuración con JDK 17 y Gradle 8.9.
+## Cómo probar entre dos personas
 
-## Importante: qué hace y qué no hace
+1. Cada persona instala la app y registra su nombre y dirección Nauta.
+2. En Ajustes, cada una configura su propia cuenta Nauta y contraseña. La app comprueba el buzón IMAP.
+3. Cada persona añade el correo `@nauta.cu` de la otra como contacto.
+4. Abre el chat individual y envía un mensaje. El destinatario lo verá en INRE cuando la app sincronice su bandeja.
+5. También puede tocar el icono de sincronización o «Comprobar mensajes nuevos».
 
-**INRE Chat 0.3.2 sigue siendo una vista previa local-first.** El perfil no verifica que la dirección Nauta exista ni autentica una cuenta INRE. Los mensajes de prueba se guardan en el teléfono y no se envían a otros usuarios. Los contactos y grupos también son locales.
+Ambas personas deben tener una cuenta Nauta activa y acceso al correo. Los mensajes viajan como correos electrónicos; el destinatario también podrá verlos desde su cliente/webmail Nauta. La entrega y el tiempo de recepción dependen de ETECSA, de la conexión y de la sincronización.
 
-Se retiró el código IMAP/SMTP heredado porque no se utilizaba desde la interfaz, no tenía la dependencia JavaMail necesaria y configuraba conexiones sin TLS. No se añadió una dependencia de correo para ocultar el error: hacerlo podría exponer credenciales y contenido. La comunicación real entre usuarios requiere diseñar y probar un protocolo INRE y confirmar con ETECSA las opciones de transporte seguro disponibles.
+## Limitaciones reales de esta primera integración
 
-## Compilar en GitHub
+- Esta versión activa chats individuales de texto. Los grupos, archivos, fotos, audios, llamadas, confirmaciones de lectura y cifrado de extremo a extremo todavía no están implementados.
+- No hay directorio central de usuarios: añadir un correo no verifica que la otra persona tenga INRE instalado.
+- No es mensajería instantánea de baja latencia: correo Nauta es el transporte y puede tardar en entregar.
+- No se debe presentar como cifrado de extremo a extremo. El correo puede quedar almacenado en los servidores y buzones Nauta.
 
-1. Sube el contenido de este proyecto a la raíz del repositorio **INre-Chat-Nuevo**.
-2. Abre la pestaña **Actions**.
-3. Ejecuta **Build INRE Chat APK** (también se ejecuta automáticamente al hacer push a `main` o `master`).
-4. Cuando termine correctamente, abre la ejecución y descarga el artefacto **INRE-Chat-0.3.2-debug**.
+## Seguridad y compatibilidad Nauta
 
-## Requisitos
+La configuración pública de Nauta que se encuentra documentada habitualmente utiliza `imap.nauta.cu:143` y `smtp.nauta.cu:25`, en algunos casos sin TLS. La app solicita STARTTLS cuando el servidor lo ofrece, pero permite que la sesión continúe si el servidor no lo ofrece para priorizar compatibilidad con el servicio Nauta. La contraseña se cifra en el almacenamiento local, pero **si Nauta no negocia TLS, las credenciales y el contenido podrían viajar sin cifrar por la red**. Se recomienda usar una contraseña exclusiva para esa cuenta y no reutilizarla en otros servicios.
+
+No se ha podido probar la autenticación ni la entrega real contra una cuenta Nauta desde este entorno. Es necesario compilar e instalar esta versión y probar el envío/recepción con dos cuentas reales antes de considerarla validada.
+
+## Compilación
 
 - JDK 17
+- Android Gradle Plugin del proyecto
 - Gradle 8.9
 - Android SDK 35
 
-## Identidad de la aplicación
-
-- Nombre visible en Android: **INRE Chat**
-- Application ID: `cu.inre.chat`
-- Versión: `0.3.2` (versionCode 5)
+El workflow de GitHub Actions compila `assembleDebug` y publica el APK como artefacto. El código de esta entrega no ha podido compilarse aquí porque el entorno de trabajo no dispone de Gradle ni de `gradle-wrapper.jar`.
